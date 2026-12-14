@@ -27,6 +27,8 @@ export function App() {
   const [loginError, setLoginError] = useState('');
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
+  const planeLogin = session?.login_mode === 'plane';
+  const identityField = planeLogin ? 'email' : 'username';
 
   const loadSession = useCallback(async () => {
     setSessionError('');
@@ -46,21 +48,19 @@ export function App() {
     try {
       const result = await request<Session>(`${api}/session`, {
         method: 'POST',
-        body: JSON.stringify({ username: form.get('username'), password: form.get('password') }),
+        body: JSON.stringify({ [identityField]: form.get(identityField), password: form.get('password') }),
       });
       if (result.authenticated) setSession(result);
       else setLoginError('登录失败，请检查账号和密码。');
     } catch (error) {
-      setLoginError(error instanceof RequestError && error.status < 500
-        ? '登录失败，请检查账号和密码。'
-        : errorMessage(error));
+      setLoginError(errorMessage(error));
     } finally {
       setLoading(false);
     }
   }
 
   function sessionEnded() {
-    setSession({ authenticated: false });
+    setSession((current) => ({ authenticated: false, login_mode: current?.login_mode }));
     void loadSession();
   }
 
@@ -79,9 +79,11 @@ export function App() {
           : !session
             ? <Loading />
             : <form className="login-form" onSubmit={signIn}>
-                <h1>登录站端工作台</h1>
-                <label>用户名<input name="username" autoComplete="username" autoFocus required /></label>
-                <label>密码<input name="password" type="password" autoComplete="current-password" required /></label>
+                <h1>{planeLogin ? '使用 Plane 账号登录' : '登录站端工作台'}</h1>
+                <label>{planeLogin ? 'Plane 邮箱' : '用户名'}<input key={identityField} name={identityField}
+                  type={planeLogin ? 'email' : 'text'} autoComplete="username" autoFocus required /></label>
+                <label>{planeLogin ? 'Plane 密码' : '密码'}<input name="password" type="password"
+                  autoComplete="current-password" required /></label>
                 {loginError && <Notice error>{loginError}</Notice>}
                 <button className="primary" disabled={loading}>{loading ? '正在登录…' : '登录'}</button>
               </form>}
@@ -181,7 +183,7 @@ function Shell({ stations, session, signOut }: { stations?: Station[]; session: 
           </>}
         </div>
         <div className="account">
-          <span className="account-name">{session.username}</span>
+          <span className="account-name">{session.display_name || session.username}</span>
           <button type="button" className="icon-button" onClick={() => void logout()} aria-label="退出登录" title="退出登录"><LogOut size={17} /></button>
         </div>
       </header>

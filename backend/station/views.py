@@ -2,11 +2,14 @@
 
 import hashlib
 import json
+from datetime import timedelta
 from uuid import UUID
 
+from django.conf import settings
 from django.contrib.auth import authenticate, login, logout
-from django.core.exceptions import RequestDataTooBig
+from django.core.exceptions import RequestDataTooBig, ValidationError
 from django.core.serializers.json import DjangoJSONEncoder
+from django.core.validators import validate_email
 from django.db import DatabaseError, connection, transaction
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
@@ -25,8 +28,10 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import services
+from .authentication import PLANE_SESSION_BACKEND, workbench_user
 from .inputs import ACTION_SPECS
 from .models import ActionReceipt, Membership, Station
+from .plane_auth import PlaneLoginError, authenticate_plane, resolve_plane_identity
 
 
 @require_safe
@@ -46,14 +51,18 @@ def health(request):
 @require_http_methods(["GET", "POST", "DELETE"])
 def session(request):
     """Read, start, or end a first-party browser session."""
+    plane_mode = settings.RELYA_AUTH_MODE == "plane"
     if request.method == "DELETE":
-        logout(request)
+        if not plane_mode or workbench_user(request) is not None:
+            logout(request)
         return HttpResponse(status=204)
     if request.method == "POST":
         try:
             body = json.loads(request.body)
         except (ValueError, RequestDataTooBig):
             body = None
+        if plane_mode:
+            return _plane_login(request, body)
         values = (
             [body.get(key) for key in ("username", "password")] if isinstance(body, dict) else []
         )
@@ -69,12 +78,43 @@ def session(request):
                 {"code": "invalid_credentials", "message": "用户名或密码错误"}, status=403
             )
         login(request, user)
-    if not request.user.is_authenticated:
-        return JsonResponse({"authenticated": False})
-    data = {"authenticated": True, "username": request.user.get_username()}
-    if request.user.is_staff:
-        data["is_staff"] = True
+    return _session_response(workbench_user(request), plane_mode)
+
+
+def _session_response(user, plane_mode):
+    """返回当前登录入口和工作台需要的用户信息。"""
+    data = {"authenticated": user is not None}
+    if plane_mode:
+        data["login_mode"] = "plane"
+    if user is not None:
+        data["username"] = user.get_username()
+        if plane_mode:
+            data["display_name"] = user.plane_identity.display_name or user.email
+        elif user.is_staff:
+            data["is_staff"] = True
     return JsonResponse(data)
+
+
+def _plane_login(request, body):
+    """校验 Plane 凭证并建立 24 小时的工作台会话。"""
+    email = body.get("email") if isinstance(body, dict) else None
+    password = body.get("password") if isinstance(body, dict) else None
+    email = email.strip().lower() if isinstance(email, str) else ""
+    try:
+        if len(email) > 254 or not isinstance(password, str) or not 1 <= len(password) <= 256:
+            raise ValidationError("Invalid credentials format")
+        validate_email(email)
+    except ValidationError:
+        return JsonResponse(
+            {"code": "invalid_input", "message": "请输入有效的 Plane 邮箱和密码。"}, status=400
+        )
+    try:
+        user = resolve_plane_identity(authenticate_plane(email, password))
+    except PlaneLoginError as exc:
+        return JsonResponse({"code": exc.code, "message": str(exc)}, status=exc.status)
+    login(request, user, backend=PLANE_SESSION_BACKEND)
+    request.session.set_expiry(timedelta(hours=24))
+    return _session_response(user, plane_mode=True)
 
 
 class StationView(APIView):

@@ -38,6 +38,26 @@ class Membership(models.Model):
         ]
 
 
+class PlaneIdentity(models.Model):
+    """把一个 Plane 部署中的用户关联到站点授权和作业使用的本地用户。"""
+
+    deployment_id = models.CharField("Plane 部署标识", max_length=100)
+    plane_user_id = models.UUIDField("Plane 用户 ID")
+    display_name = models.CharField("显示名", max_length=150)
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="plane_identity"
+    )
+
+    class Meta:
+        verbose_name = "Plane 身份"
+        verbose_name_plural = "Plane 身份"
+        constraints: ClassVar = [
+            models.UniqueConstraint(
+                fields=["deployment_id", "plane_user_id"], name="station_unique_plane_identity"
+            )
+        ]
+
+
 class ActionReceipt(models.Model):
     """保存请求指纹和首次成功响应。"""
 

@@ -2,7 +2,9 @@ export type Role = 'viewer' | 'operator' | 'reviewer' | 'admin';
 
 export interface Session {
   authenticated: boolean;
+  login_mode?: 'plane';
   username?: string;
+  display_name?: string;
   is_staff?: boolean;
 }
 
@@ -106,7 +108,7 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
     throw new RequestError(
       response.status,
       typeof data?.code === 'string' ? data.code : '',
-      typeof data?.message === 'string' && response.status < 500
+      typeof data?.message === 'string' && (response.status < 500 || data.code === 'plane_unavailable')
         ? data.message
         : localMessage[response.status] ?? '站端服务暂时无法处理请求。',
     );

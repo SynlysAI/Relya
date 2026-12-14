@@ -40,6 +40,25 @@ def test_anonymous_station_access_is_denied():
 
 
 @pytest.mark.django_db
+def test_plane_mode_rejects_a_local_admin_session(settings, django_user_model):
+    """确保本地后台登录无法进入 Plane 模式的工作台。"""
+    settings.RELYA_AUTH_MODE = "plane"
+    admin = django_user_model.objects.create_superuser(username="admin", password="local-secret")
+    client = Client()
+    client.force_login(admin)
+
+    assert client.get("/admin/").status_code == 200
+    assert client.get("/api/v1/session").json() == {"authenticated": False, "login_mode": "plane"}
+    response = client.post(
+        "/api/v1/session",
+        {"username": "admin", "password": "local-secret"},
+        content_type="application/json",
+    )
+    assert response.status_code == 400
+    assert client.get("/api/v1/stations").status_code == 403
+
+
+@pytest.mark.django_db
 def test_roles_are_scoped_and_successful_actions_are_replayed(django_user_model):
     """Isolate stations and replay actions only for the owning session and station."""
     user = django_user_model.objects.create_user(username="reviewer")

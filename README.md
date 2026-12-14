@@ -24,6 +24,28 @@ unset RELYA_DEMO_PASSWORD
 
 使用 `operator` 和刚设置的密码登录。需要后台管理时，可执行 `docker compose exec api python manage.py createsuperuser` 后访问 `/admin/`。
 
+## 使用 Plane 账号
+
+正式工作台可使用 Plane 邮箱和密码登录。先在 Relya 的 `.env` 设置以下变量，再执行 `docker compose up -d --build --wait`。同时确认目标 Plane 实例允许密码登录。
+
+| 变量 | 设置 |
+| --- | --- |
+| `RELYA_AUTH_MODE` | `plane` |
+| `PLANE_AUTH_BASE_URL` | Relya 后端可访问的 Plane HTTPS 源地址，填写域名和端口即可 |
+| `PLANE_DEPLOYMENT_ID` | 为该 Plane 实例指定的稳定标识，例如 `openeva-production` |
+
+Relya 通过 HTTPS 提供服务时，启用 `DJANGO_SECURE_COOKIES=1`。如果 TLS 在可信反向代理终止，同时设置 `DJANGO_BEHIND_PROXY=1`，并按入口域名配置 `DJANGO_ALLOWED_HOSTS` 和 `DJANGO_CSRF_TRUSTED_ORIGINS`。
+
+1. 操作员先在工作台使用 Plane 邮箱和密码登录，系统会创建身份记录。首次登录后站点列表为空。
+2. 管理员从另一个浏览器会话进入 `/admin/`，在 **Plane 身份**里用邮箱或用户 UUID 查找对应的本地用户，再在 **Memberships** 中为该用户分配站点和角色。
+3. 操作员刷新工作台即可访问获授权的站点。已有本地操作员切换到 Plane 后需重新分配成员资格，历史作业和审计归属保留。
+
+Relya 会话最长 24 小时，退出只结束 Relya 会话。Plane 停用账号会阻止下次登录。需要立即撤销 Relya 访问时，在后台停用对应的本地用户。更改 Plane 地址时应保留同一实例的部署标识，接入其他实例时应使用新的标识。
+
+本地演示使用默认的 `RELYA_AUTH_MODE=local`。设置 `DJANGO_DEBUG=1` 后，开发环境也可用 HTTP 连接回环地址上的 Plane 实例。
+
+## 容器运维
+
 健康检查和日志查询可以直接在项目目录运行。
 
 ```bash
@@ -54,7 +76,7 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-默认开发地址为 `http://127.0.0.1:5173`。Vite 将 API 与后台管理请求代理到 `http://127.0.0.1:8000`，可用 `RELYA_API_TARGET` 指向其他后端。准备好本机 Redis 后，从 `backend/` 在独立终端运行 `uv run celery -A relya worker -l info --pool=solo` 与 `uv run celery -A relya beat -l info`。对于不同的 Redis 地址，为两个命令设置相同的 `REDIS_URL`。
+默认开发地址为 `http://127.0.0.1:5173`。Vite 将 API 与后台管理请求代理到 `http://127.0.0.1:8000`，可用 `RELYA_API_TARGET` 指向其他后端。使用 `pnpm preview` 或其他会改写 `Host` 的代理时，把浏览器访问的源地址加入后端的 `DJANGO_CSRF_TRUSTED_ORIGINS`。准备好本机 Redis 后，从 `backend/` 在独立终端运行 `uv run celery -A relya worker -l info --pool=solo` 与 `uv run celery -A relya beat -l info`。对于不同的 Redis 地址，为两个命令设置相同的 `REDIS_URL`。
 
 分别从 `backend/` 和 `web/` 运行 `uv run pytest` 和 `pnpm build` 进行检查。
 

@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import dj_database_url
 from django.core.exceptions import ImproperlyConfigured
@@ -15,6 +16,31 @@ def env_list(name, default=""):
 
 
 DEBUG = os.environ.get("DJANGO_DEBUG", "0") == "1"
+RELYA_AUTH_MODE = os.environ.get("RELYA_AUTH_MODE", "local").strip()
+PLANE_AUTH_BASE_URL = os.environ.get("PLANE_AUTH_BASE_URL", "").strip().rstrip("/")
+PLANE_DEPLOYMENT_ID = os.environ.get("PLANE_DEPLOYMENT_ID", "").strip()
+if RELYA_AUTH_MODE not in {"local", "plane"}:
+    raise ImproperlyConfigured("RELYA_AUTH_MODE must be local or plane.")
+if RELYA_AUTH_MODE == "plane":
+    try:
+        plane_url = urlsplit(PLANE_AUTH_BASE_URL)
+        plane_port = plane_url.port
+    except ValueError:
+        raise ImproperlyConfigured("PLANE_AUTH_BASE_URL must be a valid origin.") from None
+    development_origin = DEBUG and plane_url.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (
+        not plane_url.hostname
+        or plane_port == 0
+        or plane_url.username is not None
+        or plane_url.path
+        or plane_url.query
+        or plane_url.fragment
+        or any(character.isspace() for character in PLANE_AUTH_BASE_URL)
+        or (plane_url.scheme != "https" and not (development_origin and plane_url.scheme == "http"))
+    ):
+        raise ImproperlyConfigured("PLANE_AUTH_BASE_URL must be an HTTPS origin.")
+    if not PLANE_DEPLOYMENT_ID or len(PLANE_DEPLOYMENT_ID) > 100:
+        raise ImproperlyConfigured("PLANE_DEPLOYMENT_ID must have 1 to 100 characters.")
 _secret = os.environ.get("DJANGO_SECRET_KEY")
 if not _secret and os.environ.get("DATABASE_URL"):
     raise ImproperlyConfigured("Set DJANGO_SECRET_KEY when configuring a database.")
@@ -78,8 +104,12 @@ AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
     {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
 ]
+AUTHENTICATION_BACKENDS = [
+    "django.contrib.auth.backends.ModelBackend",
+    "station.authentication.PlaneSessionBackend",
+]
 REST_FRAMEWORK = {
-    "DEFAULT_AUTHENTICATION_CLASSES": ["rest_framework.authentication.SessionAuthentication"],
+    "DEFAULT_AUTHENTICATION_CLASSES": ["station.authentication.WorkbenchSessionAuthentication"],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
