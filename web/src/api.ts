@@ -25,6 +25,18 @@ export interface Slot {
   kind: 'storage' | 'buffer';
   status: 'empty' | 'occupied' | 'reserved' | 'disabled' | 'unknown';
   barcode: string | null;
+  device_id: string | null;
+  column: number | null;
+  row: number | null;
+  max_height_mm: number | null;
+  display_column: number | null;
+  display_row: number | null;
+  display_coordinate: string | null;
+  occupancy: 'empty' | 'occupied' | 'unknown';
+  enabled: boolean;
+  reserved_by: string | null;
+  allocatable: boolean;
+  observed_at: string | null;
 }
 
 export type JobKind = 'inbound' | 'outbound' | 'stocktake' | 'return';
@@ -126,4 +138,11 @@ export function stationPath(id: string): string {
   return `${api}/stations/${encodeURIComponent(id)}`;
 }
 
-export type Action = (name: string, payload: Record<string, unknown>) => Promise<boolean>;
+export interface ActionFeedback<T> {
+  onSuccess?: (result: T) => void;
+  onError?: (message: string) => void;
+}
+
+export type Action = <T = unknown>(
+  name: string, payload: Record<string, unknown>, feedback?: ActionFeedback<T>,
+) => Promise<boolean>;

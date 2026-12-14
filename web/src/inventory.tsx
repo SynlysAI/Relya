@@ -1,18 +1,9 @@
 import type { ColumnDef } from '@tanstack/react-table';
-import { ArrowUpRight, Lightbulb, LightbulbOff, Pause, Play, Power, Search, Square } from 'lucide-react';
+import { ArrowUpRight, Lightbulb, LightbulbOff, Pause, Play, Power, Square } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router';
 import type { Job, Slot, StationState } from './api';
 import { DataTable, label, PageHeading, Section, Status, time, useWorkspace } from './ui';
-
-const slotColumns: ColumnDef<Slot, unknown>[] = [
-  { header: '库位', accessorKey: 'code', cell: ({ row }) => <code>{row.original.code}</code> },
-  { header: '分区', accessorKey: 'zone' },
-  { header: '柜体', accessorKey: 'cabinet' },
-  { header: '类型', accessorKey: 'kind', cell: ({ row }) => label(row.original.kind) },
-  { header: '状态', accessorKey: 'status', cell: ({ row }) => <Status value={row.original.status} /> },
-  { header: '物料条码', accessorKey: 'barcode', cell: ({ row }) => <code>{row.original.barcode || '—'}</code> },
-];
 
 const jobColumns: ColumnDef<Job, unknown>[] = [
   { header: '操作', accessorKey: 'kind', cell: ({ row }) => label(row.original.kind) },
@@ -25,8 +16,7 @@ export function Dashboard() {
   const { state, admin, operate, review, busy, act } = useWorkspace();
   const { station, slots, jobs, alarms, simulator } = state;
   const storage = slots.filter((slot) => slot.kind === 'storage');
-  const occupied = storage.filter((slot) => slot.status === 'occupied').length;
-  const available = storage.filter((slot) => slot.status === 'empty').length;
+  const buffers = slots.filter((slot) => slot.kind === 'buffer');
   const activeJobs = jobs.filter((job) => ['pending', 'running', 'awaiting_confirmation', 'awaiting_review'].includes(job.status));
   const openAlarms = alarms.filter((alarm) => alarm.status === 'open');
   const controls = [
@@ -43,12 +33,10 @@ export function Dashboard() {
     <PageHeading title="站端总览">
       {operate && <Link className="button primary" to="inbound">办理入库<ArrowUpRight size={15} aria-hidden="true" /></Link>}
     </PageHeading>
-    <dl className="metrics" aria-label="当前站点汇总">
-      <div><dt>存储位占用</dt><dd>{occupied}<small> / {storage.length}</small></dd></div>
-      <div><dt>空闲存储位</dt><dd>{available}</dd></div>
-      <div><dt>进行中任务</dt><dd>{activeJobs.length}</dd></div>
-      <div><dt>待处理告警</dt><dd>{openAlarms.length}</dd></div>
-    </dl>
+    <div className="inventory-summaries">
+      <SlotSummary slots={storage} kind="storage" title="正式库位" />
+      <SlotSummary slots={buffers} kind="buffer" title="交接缓存" />
+    </div>
     <Section title="设备状态" actions={<>
       {station.light_on !== undefined && <span className="muted">{station.light_on ? '照明已开启' : '照明已关闭'}</span>}
       <Status value={station.status} />
@@ -89,48 +77,22 @@ export function Dashboard() {
   </>;
 }
 
-export function Storage() {
-  const { state, review, busy, act } = useWorkspace();
-  const [query, setQuery] = useState('');
-  const [zone, setZone] = useState('');
-  const [kind, setKind] = useState('');
-  const [status, setStatus] = useState('');
-  const zones = [...new Set(state.slots.map((slot) => slot.zone))].sort();
-  const normalized = query.trim().toLowerCase();
-  const slots = state.slots.filter((slot) => (!zone || slot.zone === zone) && (!kind || slot.kind === kind)
-    && (!status || slot.status === status)
-    && (!normalized || [slot.code, slot.barcode, slot.cabinet].some((value) => value?.toLowerCase().includes(normalized))));
-  const columns: ColumnDef<Slot, unknown>[] = review ? [...slotColumns, {
-    id: 'actions', header: '操作', cell: ({ row }) => {
-      const slot = row.original;
-      const enabled = slot.status !== 'reserved';
-      return <button type="button" className="compact" disabled={busy || !enabled} onClick={() => void act('slot.toggle', { slot_id: slot.id })}>
-        {slot.status === 'disabled' ? '启用' : '停用'}
-      </button>;
-    },
-  }] : slotColumns;
-
-  return <>
-    <PageHeading title="库位与库存" />
-    <Section title="库位明细" actions={<span className="muted">{slots.length} 个库位</span>}>
-      <div className="filters">
-        <label className="search-field"><span className="sr-only">搜索库位或条码</span><Search size={16} aria-hidden="true" />
-          <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索库位、柜体或条码" />
-        </label>
-        <label>分区<select value={zone} onChange={(event) => setZone(event.target.value)}>
-          <option value="">全部</option>{zones.map((item) => <option key={item}>{item}</option>)}
-        </select></label>
-        <label>类型<select value={kind} onChange={(event) => setKind(event.target.value)}>
-          <option value="">全部</option><option value="storage">存储位</option><option value="buffer">缓冲位</option>
-        </select></label>
-        <label>状态<select value={status} onChange={(event) => setStatus(event.target.value)}>
-          <option value="">全部</option>
-          {['empty', 'occupied', 'reserved', 'disabled', 'unknown'].map((item) => <option key={item} value={item}>{label(item)}</option>)}
-        </select></label>
-      </div>
-      <DataTable name="库位明细" data={slots} columns={columns} empty="没有符合当前条件的库位。" />
-    </Section>
-  </>;
+function SlotSummary({ slots, kind, title }: { slots: Slot[]; kind: Slot['kind']; title: string }) {
+  const counts = [
+    { key: '', name: '总位数', count: slots.length },
+    { key: 'allocatable', name: '可分配', count: slots.filter((slot) => slot.allocatable).length },
+    ...(['occupied', 'reserved', 'disabled', 'unknown'] as const).map((key) => ({
+      key, name: key === 'unknown' ? '待核对' : label(key), count: slots.filter((slot) => slot.status === key).length,
+    })),
+  ];
+  return <Section title={title}>
+    <dl className="slot-metrics" aria-label={title}>
+      {counts.map(({ key, name, count }) => <div key={key}>
+        <dt>{name}</dt>
+        <dd><Link aria-label={`${title}${name} ${count}`} to={`storage?kind=${kind}${key ? `&status=${key}` : ''}`}>{count}</Link></dd>
+      </div>)}
+    </dl>
+  </Section>;
 }
 
 type Alarm = StationState['alarms'][number];

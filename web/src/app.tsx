@@ -1,14 +1,15 @@
 import {
   Archive, ArrowDownToLine, ArrowUpFromLine, Bell, ClipboardList, LayoutDashboard,
-  LogOut, Menu, PanelTop, RefreshCw, Settings, X,
+  LogOut, Menu, PanelLeftClose, PanelLeftOpen, RefreshCw, Settings, X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, NavLink, Navigate, Outlet, Route, Routes, useLocation, useNavigate, useParams } from 'react-router';
 import {
   api, errorMessage, idempotencyKey, isSessionExpired, request, RequestError, stationPath,
-  type Session, type Station, type StationState,
+  type ActionFeedback, type Session, type Station, type StationState,
 } from './api';
-import { Dashboard, Records, Storage } from './inventory';
+import { Dashboard, Records } from './inventory';
+import { Storage } from './storage';
 import { Stocktake, Transfer } from './workflows';
 import { label, Loading, Notice, Status, WorkspaceContext } from './ui';
 
@@ -94,11 +95,10 @@ export function App() {
   return <StationApp session={session} signOut={signOut} sessionEnded={sessionEnded} />;
 }
 
-function Brand() {
-  return <div className="brand">
-    <PanelTop size={24} strokeWidth={1.7} aria-hidden="true" />
-    <div><strong>Relya</strong><span>站端物料管理</span></div>
-  </div>;
+function Brand({ mark = false, decorative = false }: { mark?: boolean; decorative?: boolean }) {
+  return <img className={`brand${mark ? ' brand-mark' : ''}`} alt={decorative ? '' : 'Relya'}
+    src={mark ? '/brand/relya-mark.png' : '/brand/relya.png'}
+    width={mark ? 361 : 1322} height={275} />;
 }
 
 function StationApp({ session, signOut, sessionEnded }: { session: Session; signOut: () => Promise<void>; sessionEnded: () => void }) {
@@ -146,6 +146,7 @@ function Shell({ stations, session, signOut }: { stations?: Station[]; session: 
   const active = stations?.find((station) => location.pathname.split('/')[2] === encodeURIComponent(station.id));
   const activePath = active && `/stations/${encodeURIComponent(active.id)}`;
   const [menuOpen, setMenuOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
   const [error, setError] = useState('');
 
   async function logout() {
@@ -157,27 +158,43 @@ function Shell({ stations, session, signOut }: { stations?: Station[]; session: 
     }
   }
 
-  return <div className="shell">
+  function switchStation(id: string) {
+    const suffix = activePath ? location.pathname.slice(activePath.length) : '';
+    navigate(`/stations/${encodeURIComponent(id)}${suffix}`);
+  }
+
+  return <div className={`shell${collapsed ? ' shell-collapsed' : ''}`}>
     <a className="skip-link" href="#main">跳到内容</a>
     <button type="button" className="mobile-menu icon-button" aria-label={menuOpen ? '关闭导航' : '打开导航'}
       aria-expanded={menuOpen} aria-controls="sidebar" onClick={() => setMenuOpen(!menuOpen)}>
       {menuOpen ? <X size={19} /> : <Menu size={19} />}
     </button>
     <aside className={`sidebar${menuOpen ? ' sidebar-open' : ''}`} id="sidebar">
-      <Link to="/" className="brand-link" onClick={() => setMenuOpen(false)}><Brand /></Link>
+      <Link to={activePath ?? '/'} className="brand-link" aria-label="Relya 首页" onClick={() => setMenuOpen(false)}>
+        <Brand decorative />
+        <Brand mark decorative />
+      </Link>
       {activePath && <nav className="navigation" aria-label="站端功能">
         {navigation.map(({ url, name, icon: Icon }) =>
-          <NavLink key={url} to={url ? `${activePath}/${url}` : activePath} end onClick={() => setMenuOpen(false)}>
-            <Icon size={17} aria-hidden="true" />{name}
+          <NavLink key={url} to={url ? `${activePath}/${url}` : activePath} end aria-label={name} title={name} onClick={() => setMenuOpen(false)}>
+            <Icon size={17} aria-hidden="true" /><span>{name}</span>
           </NavLink>)}
       </nav>}
-      {session.is_staff && <a className="admin-link" href="/admin/"><Settings size={17} aria-hidden="true" />管理后台</a>}
+      {session.is_staff && <a className="admin-link" href="/admin/" aria-label="管理后台" title="管理后台">
+        <Settings size={17} aria-hidden="true" /><span>管理后台</span>
+      </a>}
     </aside>
     <div className="work-area">
       <header className="topbar">
         <div className="station-context">
+          <button type="button" className="desktop-collapse icon-button" aria-label={collapsed ? '展开侧栏' : '折叠侧栏'}
+            title={collapsed ? '展开侧栏' : '折叠侧栏'} aria-expanded={!collapsed} aria-controls="sidebar"
+            onClick={() => setCollapsed(!collapsed)}>
+            {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+          </button>
+          <Link to={activePath ?? '/'} className="mobile-brand brand-link" aria-label="Relya 首页"><Brand mark decorative /></Link>
           {active && <><label className="sr-only" htmlFor="station">站点</label>
-            <select id="station" value={active.id} onChange={(event) => navigate(`/stations/${encodeURIComponent(event.target.value)}`)}>
+            <select id="station" value={active.id} onChange={(event) => switchStation(event.target.value)}>
               {stations?.map((station) => <option key={station.id} value={station.id}>{station.name}</option>)}
             </select>
           </>}
@@ -211,6 +228,7 @@ function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () =
   const inFlight = useRef(false);
   const retryKeys = useRef(new Map<string, string>());
   const generation = useRef(0);
+  const active = useRef(false);
   const sessionEndedRef = useRef(sessionEnded);
   sessionEndedRef.current = sessionEnded;
   const path = stationPath(id);
@@ -232,17 +250,19 @@ function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () =
   }, [path]);
 
   useEffect(() => {
+    active.current = true;
     void refresh();
     const timer = window.setInterval(() => {
       if (!inFlight.current && !document.hidden) void refresh();
     }, 2500);
     return () => {
+      active.current = false;
       window.clearInterval(timer);
       generation.current++;
     };
   }, [refresh]);
 
-  async function act(name: string, payload: Record<string, unknown>) {
+  async function act<T>(name: string, payload: Record<string, unknown>, feedback?: ActionFeedback<T>) {
     if (inFlight.current) return false;
     inFlight.current = true;
     setActionError('');
@@ -253,25 +273,30 @@ function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () =
       // A lost response can still represent a committed action.
       const key = retryKeys.current.get(signature) ?? idempotencyKey();
       retryKeys.current.set(signature, key);
-      await request(`${path}/actions/${name}`, {
+      const result = await request<T>(`${path}/actions/${name}`, {
         method: 'POST',
         body,
         headers: { 'Idempotency-Key': key },
       });
       retryKeys.current.delete(signature);
+      if (!active.current) return false;
       await refresh();
+      if (!active.current) return false;
+      feedback?.onSuccess?.(result);
       return true;
     } catch (error) {
+      if (!active.current) return false;
       if (error instanceof RequestError && error.status < 500) retryKeys.current.delete(signature);
       if (isSessionExpired(error)) sessionEndedRef.current();
       else {
-        setActionError(errorMessage(error));
+        if (feedback?.onError) feedback.onError(errorMessage(error));
+        else setActionError(errorMessage(error));
         void refresh();
       }
       return false;
     } finally {
       inFlight.current = false;
-      setBusy(false);
+      if (active.current) setBusy(false);
     }
   }
 
@@ -287,7 +312,8 @@ function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () =
     }}>
       <div className="scope-line">
         <span><Status value={state.station.online ? 'online' : 'offline'} />{role && label(role)}</span>
-        <button type="button" className="icon-button" title="刷新站点" aria-label="刷新站点" onClick={() => void refresh()}>
+        <button type="button" className="icon-button" title="刷新站点" aria-label="刷新站点"
+          onMouseDown={(event) => { if (event.button === 0) event.preventDefault(); }} onClick={() => void refresh()}>
           <RefreshCw size={16} />
         </button>
       </div>

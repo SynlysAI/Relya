@@ -34,7 +34,7 @@ export function Transfer({ mode }: { mode: 'inbound' | 'outbound' }) {
   const { state, operate, act, busy } = useWorkspace();
   const kind = mode === 'outbound' ? mode : returning ? 'return' : 'inbound';
   const title = label(kind);
-  const slots = state.slots.filter((slot) => slot.status === 'empty');
+  const slots = state.slots.filter((slot) => slot.allocatable);
   const [reference, setReference] = useState('');
   const [barcodes, setBarcodes] = useState('');
   const jobs = state.jobs.filter((job) => job.kind === kind);
