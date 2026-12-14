@@ -89,4 +89,7 @@ pnpm exec playwright install chromium
 ## 项目资料
 
 - [站端模型与系统边界](docs/architecture.md)
+- [WHITE-41 站端物料作业 PRD](docs/white-41-station-material-prd.md)
+- [站端操作台 UI 与可视化规格](docs/white-41-station-ui-spec.md)
+- [WHITE-41 分阶段开发计划](docs/white-41-development-plan.md)
 - [MIT 许可证](LICENSE)
