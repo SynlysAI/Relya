@@ -132,6 +132,33 @@ class StationDomainTests(TestCase):
             ["BOX-001", "BOX-002"],
         )
 
+    def test_soft_pause_allows_pickup_and_defers_the_next_dispatch(self):
+        station = seed_demo()
+
+        def act(action, **payload):
+            return perform(station, None, action, payload)
+
+        job = act("outbound.start", reference="OUT-1001", barcodes=["MAT-0001", "MAT-0002"])["job"]
+        first, second = job["lines"]
+        tick()
+        act("control", command="pause")
+        with self.assertRaises(DomainError) as stopped:
+            act("outbound.start", reference="OUT-1001", barcodes=["MAT-0002"])
+        self.assertEqual(stopped.exception.code, "STATION_UNAVAILABLE")
+        job = act("outbound.confirm", job_id=job["id"], line_id=first["id"])["job"]
+        self.assertEqual(job["status"], "pending")
+        with self.assertRaises(DomainError):
+            act("outbound.confirm", job_id=job["id"], line_id=first["id"])
+        tick()
+        self.assertEqual(station.slots.get(barcode="MAT-0002").kind, Slot.Kind.STORAGE)
+        self.assertEqual(station.outbox.filter(kind=Outbox.Kind.OUT).count(), 1)
+        act("control", command="resume")
+        tick()
+        self.assertEqual(station.slots.get(barcode="MAT-0002").kind, Slot.Kind.BUFFER)
+        job = act("outbound.confirm", job_id=job["id"], line_id=second["id"])["job"]
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(station.outbox.filter(kind=Outbox.Kind.OUT).count(), 2)
+
     def test_scheduled_zone_inventory_does_not_generate_full_snapshot(self):
         schedule = self.act("schedule.create", scope="A", interval_minutes=5)["schedule"]
         self.station.schedules.filter(pk=schedule["id"]).update(

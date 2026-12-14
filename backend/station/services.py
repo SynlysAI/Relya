@@ -68,11 +68,11 @@ def _require_status(job, *expected):
         raise DomainError("INVALID_STATE", "当前作业阶段不允许该操作。")
 
 
-def _require_ready(station):
+def _require_ready(station, *, allow_paused=False):
     """检查站点是否允许物理作业。"""
     if not station.online:
         raise DomainError("STATION_OFFLINE", "站点离线。")
-    if station.status != "ready":
+    if station.status != "ready" and not (allow_paused and station.status == "paused"):
         raise DomainError("STATION_UNAVAILABLE", "站点暂停或已停止。")
 
 
@@ -435,7 +435,7 @@ def _outbound_start(station, actor, payload):
 
 def _outbound_confirm(station, actor, payload):
     """确认单件物料离站并保存出库事实。"""
-    _require_ready(station)
+    _require_ready(station, allow_paused=True)
     job = _job(station, payload, Job.Kind.OUTBOUND)
     _require_status(job, Job.Status.AWAITING_CONFIRMATION)
     line = _lookup(job.lines.select_related("buffer"), payload["line_id"], "作业行")
