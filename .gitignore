@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.sqlite3
+staticfiles/
+.celerybeat*
+celerybeat-schedule*
+node_modules/
+dist/
+test-results/
+playwright-report/
+.DS_Store

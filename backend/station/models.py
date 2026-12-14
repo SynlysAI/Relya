@@ -1,0 +1,249 @@
+import uuid
+from typing import ClassVar
+
+from django.conf import settings
+from django.db import models
+from django.db.models import Q
+
+
+class Station(models.Model):
+    """站点及本地模拟器状态。"""
+
+    slug = models.SlugField(unique=True)
+    name = models.CharField(max_length=120)
+    online = models.BooleanField(default=True)
+    sink_online = models.BooleanField(default=True)
+    authorize = models.BooleanField(default=True)
+    status = models.CharField(max_length=16, default="ready")
+    light_on = models.BooleanField(default=False)
+
+
+class Membership(models.Model):
+    """用户在单个站点的角色。"""
+
+    class Role(models.TextChoices):
+        VIEWER = "viewer"
+        OPERATOR = "operator"
+        REVIEWER = "reviewer"
+        ADMIN = "admin"
+
+    station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="memberships")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    role = models.CharField(max_length=12, choices=Role.choices, default=Role.VIEWER)
+    department = models.CharField(max_length=120, blank=True)
+
+    class Meta:
+        constraints: ClassVar = [
+            models.UniqueConstraint(fields=["station", "user"], name="station_unique_member")
+        ]
+
+
+class ActionReceipt(models.Model):
+    """保存请求指纹和首次成功响应。"""
+
+    station = models.ForeignKey(Station, on_delete=models.CASCADE)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    key = models.UUIDField()
+    digest = models.CharField(max_length=64)
+    response = models.JSONField()
+
+    class Meta:
+        constraints: ClassVar = [
+            models.UniqueConstraint(
+                fields=["station", "user", "key"], name="station_unique_receipt"
+            )
+        ]
+
+
+class Job(models.Model):
+    """站点物料作业及其当前阶段。"""
+
+    class Kind(models.TextChoices):
+        INBOUND = "inbound"
+        OUTBOUND = "outbound"
+        STOCKTAKE = "stocktake"
+        RETURN = "return"
+
+    class Status(models.TextChoices):
+        PENDING = "pending"
+        AWAITING_CONFIRMATION = "awaiting_confirmation"
+        RUNNING = "running"
+        AWAITING_REVIEW = "awaiting_review"
+        COMPLETED = "completed"
+        CANCELLED = "cancelled"
+        FAILED = "failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="jobs")
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING)
+    reference = models.CharField(max_length=120, blank=True)
+    scope = models.CharField(max_length=80, blank=True)
+    deadline_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes: ClassVar = [models.Index(fields=["station", "status"])]
+
+
+class Slot(models.Model):
+    """库位或缓存位的占用和作业预留。"""
+
+    class Kind(models.TextChoices):
+        STORAGE = "storage"
+        BUFFER = "buffer"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="slots")
+    code = models.CharField(max_length=40)
+    zone = models.CharField(max_length=80)
+    cabinet = models.CharField(max_length=80)
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    barcode = models.CharField(max_length=120, null=True, blank=True)
+    enabled = models.BooleanField(default=True)
+    unknown = models.BooleanField(default=False)
+    reserved_by = models.ForeignKey(Job, null=True, blank=True, on_delete=models.SET_NULL)
+
+    class Meta:
+        ordering = ("code",)
+        constraints: ClassVar = [
+            models.UniqueConstraint(fields=["station", "code"], name="station_unique_slot_code"),
+            models.UniqueConstraint(
+                fields=["station", "barcode"],
+                condition=Q(barcode__isnull=False),
+                name="station_unique_barcode",
+            ),
+        ]
+
+
+class JobLine(models.Model):
+    """单件条码的作业目标、缓存和处理状态。"""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name="lines")
+    barcode = models.CharField(max_length=120)
+    status = models.CharField(max_length=24, choices=Job.Status.choices, default=Job.Status.PENDING)
+    slot = models.ForeignKey(Slot, on_delete=models.PROTECT, related_name="job_lines")
+    buffer = models.ForeignKey(
+        Slot, null=True, blank=True, on_delete=models.PROTECT, related_name="buffer_lines"
+    )
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ("position",)
+        constraints: ClassVar = [
+            models.UniqueConstraint(fields=["job", "barcode"], name="station_unique_job_barcode")
+        ]
+
+
+class Observation(models.Model):
+    """盘点采集时的预期占用和独立的观察结果。"""
+
+    job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name="observations")
+    slot = models.ForeignKey(Slot, on_delete=models.PROTECT)
+    expected = models.CharField(max_length=120, null=True, blank=True)
+    observed = models.CharField(max_length=120, null=True, blank=True)
+    recorded = models.BooleanField(default=False)
+    observed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints: ClassVar = [
+            models.UniqueConstraint(fields=["job", "slot"], name="station_unique_count_slot")
+        ]
+
+
+class Intent(models.Model):
+    """来自合成台账的只读出库意图。"""
+
+    station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="intents")
+    reference = models.CharField(max_length=120)
+    barcodes = models.JSONField(default=list)
+
+    class Meta:
+        constraints: ClassVar = [
+            models.UniqueConstraint(
+                fields=["station", "reference"], name="station_unique_intent_ref"
+            )
+        ]
+
+
+class Alarm(models.Model):
+    """待处置或已完成处置的站点报警。"""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="alarms")
+    job = models.ForeignKey(Job, null=True, blank=True, on_delete=models.SET_NULL)
+    code = models.CharField(max_length=48)
+    message = models.CharField(max_length=240)
+    severity = models.CharField(max_length=12)
+    status = models.CharField(max_length=16, default="open")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class Audit(models.Model):
+    """追加写入的人工和系统操作记录。"""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="audit")
+    action = models.CharField(max_length=80)
+    detail = models.CharField(max_length=240)
+    actor = models.CharField(max_length=150, default="system")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class Outbox(models.Model):
+    """与物理事实同事务保存的待投递记录。"""
+
+    class Kind(models.TextChoices):
+        OUT = "OUT"
+        RETURN = "RETURN"
+        ADJUST = "ADJUST"
+        SNAPSHOT = "SNAPSHOT"
+
+    class Status(models.TextChoices):
+        PENDING = "pending"
+        RETRY = "retry"
+        DELIVERED = "delivered"
+        DEAD_LETTER = "dead_letter"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="outbox")
+    job = models.ForeignKey(Job, on_delete=models.PROTECT, related_name="events")
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    payload = models.JSONField(default=dict)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    attempts = models.PositiveIntegerField(default=0)
+    occurred_at = models.DateTimeField()
+    next_attempt_at = models.DateTimeField()
+    delivered_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes: ClassVar = [models.Index(fields=["station", "status", "next_attempt_at"])]
+
+
+class DeliveryReceipt(models.Model):
+    """模拟接收端按源事件标识保存的持久确认。"""
+
+    event = models.OneToOneField(Outbox, primary_key=True, on_delete=models.CASCADE)
+    received_at = models.DateTimeField()
+
+
+class CountSchedule(models.Model):
+    """站点整站或选区盘点的定时计划。"""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="schedules")
+    scope = models.CharField(max_length=80)
+    interval_minutes = models.PositiveIntegerField()
+    enabled = models.BooleanField(default=True)
+    next_run_at = models.DateTimeField()
+
+    class Meta:
+        constraints: ClassVar = [
+            models.CheckConstraint(
+                condition=Q(interval_minutes__gt=0), name="station_schedule_positive_interval"
+            ),
+            models.UniqueConstraint(
+                fields=["station", "scope"], condition=Q(enabled=True), name="station_active_scope"
+            ),
+        ]
