@@ -5,6 +5,8 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
+from .topology import DEMO_DEVICE_ID
+
 
 class Station(models.Model):
     """站点及本地模拟器状态。"""
@@ -123,6 +125,12 @@ class Slot(models.Model):
     enabled = models.BooleanField(default=True)
     unknown = models.BooleanField(default=False)
     reserved_by = models.ForeignKey(Job, null=True, blank=True, on_delete=models.SET_NULL)
+    device_id = models.CharField(max_length=80, null=True, blank=True)
+    column = models.PositiveSmallIntegerField(null=True, blank=True)
+    row = models.PositiveSmallIntegerField(null=True, blank=True)
+    max_height_mm = models.PositiveSmallIntegerField(null=True, blank=True)
+    display_column = models.PositiveSmallIntegerField(null=True, blank=True)
+    display_row = models.PositiveSmallIntegerField(null=True, blank=True)
 
     class Meta:
         ordering = ("code",)
@@ -132,6 +140,47 @@ class Slot(models.Model):
                 fields=["station", "barcode"],
                 condition=Q(barcode__isnull=False),
                 name="station_unique_barcode",
+            ),
+            models.CheckConstraint(
+                condition=Q(column__isnull=True, row__isnull=True)
+                | (
+                    Q(kind="storage", device_id__isnull=False, column__isnull=False, row__isnull=False)
+                    & ~Q(device_id="")
+                    & Q(column__gt=0, row__gt=0)
+                ),
+                name="station_slot_device_position",
+            ),
+            models.CheckConstraint(
+                condition=~Q(device_id=DEMO_DEVICE_ID) | Q(column__isnull=True)
+                | Q(column__range=(1, 4), row__lte=14)
+                | Q(column__range=(5, 8), row__lte=7)
+                | Q(column__range=(9, 10), row__lte=4),
+                name="station_slot_demo_bounds",
+            ),
+            models.CheckConstraint(
+                condition=Q(display_column__isnull=True, display_row__isnull=True)
+                | Q(
+                    column__isnull=False,
+                    display_column__isnull=False,
+                    display_row__isnull=False,
+                    display_column__gt=0,
+                    display_row__gt=0,
+                ),
+                name="station_slot_display_position",
+            ),
+            models.CheckConstraint(
+                condition=Q(max_height_mm__isnull=True) | Q(kind="storage", max_height_mm__gt=0),
+                name="station_slot_positive_height",
+            ),
+            models.UniqueConstraint(
+                fields=["station", "device_id", "column", "row"],
+                condition=Q(kind="storage", column__isnull=False),
+                name="station_unique_device_position",
+            ),
+            models.UniqueConstraint(
+                fields=["station", "device_id", "display_column", "display_row"],
+                condition=Q(kind="storage", display_column__isnull=False),
+                name="station_unique_display_position",
             ),
         ]
 

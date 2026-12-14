@@ -2,6 +2,7 @@ from collections import Counter
 from datetime import timedelta
 
 from django.db import transaction
+from django.db.models import OuterRef, Subquery
 from django.utils import timezone
 
 from .models import (
@@ -15,6 +16,7 @@ from .models import (
     Station,
 )
 from .simulator import Simulator
+from .topology import DEMO_GROUPS, demo_position
 
 ACTIVE = (
     Job.Status.PENDING,
@@ -23,7 +25,6 @@ ACTIVE = (
     Job.Status.AWAITING_REVIEW,
 )
 OUTBOX_LIMIT = 5
-DEMO_GROUPS = (14, 14, 14, 14, 7, 7, 7, 7, 4, 4)
 
 
 class DomainError(Exception):
@@ -128,6 +129,7 @@ def _serialize_slot(slot):
         status = "disabled"
     if slot.unknown:
         status = "unknown"
+    observed_at = slot.observed_at
     return {
         "id": str(slot.pk),
         "code": slot.code,
@@ -136,7 +138,28 @@ def _serialize_slot(slot):
         "kind": slot.kind,
         "status": status,
         "barcode": slot.barcode,
+        "device_id": slot.device_id,
+        "column": slot.column,
+        "row": slot.row,
+        "max_height_mm": slot.max_height_mm,
+        "display_column": slot.display_column,
+        "display_row": slot.display_row,
+        "display_coordinate": (
+            f"C{slot.display_column:02}-R{slot.display_row:02}" if slot.display_column else None
+        ),
+        "occupancy": "unknown" if slot.unknown else "empty" if slot.barcode is None else "occupied",
+        "enabled": slot.enabled,
+        "reserved_by": str(slot.reserved_by_id) if slot.reserved_by_id else None,
+        "allocatable": status == "empty" and slot.barcode is None,
+        "observed_at": observed_at.isoformat() if observed_at else None,
     }
+
+
+def _slot_projection(station):
+    latest = Observation.objects.filter(
+        slot_id=OuterRef("pk"), job__station=station, recorded=True, observed_at__isnull=False,
+    ).order_by("-observed_at")
+    return station.slots.annotate(observed_at=Subquery(latest.values("observed_at")[:1]))
 
 
 def _serialize_job(job):
@@ -264,7 +287,7 @@ def station_state(station):
             "sink_online": station.sink_online,
             "authorize": station.authorize,
         },
-        "slots": [_serialize_slot(slot) for slot in station.slots.all()],
+        "slots": [_serialize_slot(slot) for slot in _slot_projection(station)],
         "jobs": [_serialize_job(job) for job in jobs],
         "alarms": [
             _serialize_alarm(alarm) for alarm in station.alarms.order_by("-created_at")[:100]
@@ -608,14 +631,49 @@ def _control(station, actor, payload):
 
 
 def _slot_toggle(station, actor, payload):
-    """停用或恢复未被作业占用的库位。"""
-    slot = _lookup(station.slots.all(), payload["slot_id"], "库位")
-    if slot.reserved_by_id:
-        raise DomainError("SLOT_UNAVAILABLE", "作业预留中的库位无法更改。")
-    slot.enabled = not slot.enabled
-    slot.save(update_fields=["enabled"])
-    _audit(station, "slot.toggle", slot.code, actor)
+    """按站点锁内读取的占用状态变更分配限制。"""
+    slot = _lookup(_slot_projection(station), payload["slot_id"], "库位")
+    _set_slot_enabled(slot, actor, payload.get("enabled", not slot.enabled), payload.get("reason"))
     return {"slot": _serialize_slot(slot)}
+
+
+def _set_slot_enabled(slot, actor, enabled, reason):
+    if slot.enabled == enabled:
+        return
+    if not enabled:
+        if slot.unknown:
+            raise DomainError("SLOT_UNKNOWN", f"{slot.code} 的占用待核对，无法停用。")
+        if slot.reserved_by_id:
+            raise DomainError("SLOT_RESERVED", f"{slot.code} 已被作业预留，无法停用。")
+        if slot.barcode is not None:
+            raise DomainError("SLOT_OCCUPIED", f"{slot.code} 有料，无法停用。")
+    slot.enabled = enabled
+    slot.save(update_fields=["enabled"])
+    if reason:
+        operation = "解除停用" if enabled else "停用"
+        detail = f"{slot.code} ({slot.pk}) {operation} · {reason}"
+    else:
+        detail = slot.code
+    _audit(slot.station, "slot.toggle", detail, actor)
+
+
+def _buffer_toggle(station, actor, payload):
+    """按交接位返回变更结果，允许单独重试失败项。"""
+    slot_ids = payload["slot_ids"]
+    buffers = station.slots.filter(kind=Slot.Kind.BUFFER).in_bulk(slot_ids)
+    succeeded = []
+    failed = []
+    for slot_id in slot_ids:
+        slot = buffers.get(slot_id)
+        try:
+            if slot is None:
+                raise DomainError("NOT_FOUND", "当前站点没有该交接位。")
+            _set_slot_enabled(slot, actor, payload["enabled"], payload["reason"])
+        except DomainError as error:
+            failed.append({"id": str(slot_id), "code": error.code, "message": error.message})
+        else:
+            succeeded.append(str(slot_id))
+    return {"succeeded": succeeded, "failed": failed}
 
 
 def _outbox_retry(station, actor, payload):
@@ -670,6 +728,7 @@ ACTIONS = {
     "alarm.resolve": _alarm_resolve,
     "control": _control,
     "slot.toggle": _slot_toggle,
+    "buffer.toggle": _buffer_toggle,
     "outbox.retry": _outbox_retry,
     "simulator.configure": _simulator_configure,
 }
@@ -809,6 +868,10 @@ def seed_demo(group_sizes=DEMO_GROUPS):
                 cabinet=zone,
                 kind=Slot.Kind.STORAGE,
                 barcode=occupied,
+                **(
+                    demo_position(group + 1, index)
+                    if group_sizes == DEMO_GROUPS else {}
+                ),
             )
     for index in range(1, 3):
         station.slots.create(

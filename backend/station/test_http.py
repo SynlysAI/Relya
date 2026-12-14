@@ -8,7 +8,7 @@ import pytest
 from django.db import connection, connections
 from django.test import Client
 
-from station.models import Job, Membership, Slot, Station
+from station.models import Audit, Job, Membership, Slot, Station
 
 
 @pytest.mark.django_db
@@ -90,8 +90,83 @@ def test_roles_are_scoped_and_successful_actions_are_replayed(django_user_model)
     assert client.post(url, {"command": "light_on"}, **options).status_code == 403
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("kind", ["storage", "buffer"])
+def test_slot_disable_validates_live_occupancy_and_audits_reason(django_user_model, kind):
+    station = Station.objects.create(slug="one", name="Station One")
+    job = Job.objects.create(station=station, kind="stocktake")
+    slot = station.slots.create(code="A1", zone="A", cabinet="A", kind=kind)
+    user = django_user_model.objects.create_user(username="reviewer")
+    membership = Membership.objects.create(station=station, user=user, role="operator")
+    client = Client()
+    client.force_login(user)
+    url = "/api/v1/stations/one/actions/slot.toggle"
+
+    def toggle(enabled, key=None):
+        return client.post(
+            url,
+            {"slot_id": str(slot.id), "enabled": enabled, "reason": "例行维护"},
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY=key or str(uuid4()),
+        )
+
+    assert toggle(False).status_code == 403
+    membership.role = "reviewer"
+    membership.save(update_fields=["role"])
+    for state, code in [
+        ({"barcode": "MAT-001"}, "SLOT_OCCUPIED"),
+        ({"unknown": True}, "SLOT_UNKNOWN"),
+        ({"reserved_by": job}, "SLOT_RESERVED"),
+    ]:
+        station.slots.update(**({"barcode": None, "unknown": False, "reserved_by": None} | state))
+        response = toggle(False)
+        assert response.status_code == 409
+        assert response.json()["code"] == code
+    assert not Audit.objects.exists()
+    station.slots.update(reserved_by=None)
+    key = str(uuid4())
+    assert toggle(False, key).json()["slot"]["allocatable"] is False
+    assert toggle(False, key).status_code == 200
+    assert "例行维护" in Audit.objects.get().detail
+    station.slots.update(barcode="MAT-001", unknown=True)
+    enabled = toggle(True).json()["slot"]
+    assert enabled["enabled"] and enabled["barcode"] == "MAT-001"
+    assert enabled["status"] == "unknown" and not enabled["allocatable"]
+
+
+@pytest.mark.django_db
+def test_buffer_batch_only_changes_local_buffers(django_user_model):
+    station = Station.objects.create(slug="batch", name="Batch")
+    other = Station.objects.create(slug="other", name="Other")
+    local = station.slots.create(code="B1", zone="B", cabinet="B", kind="buffer")
+    occupied = station.slots.create(
+        code="B2", zone="B", cabinet="B", kind="buffer", barcode="MAT-001",
+    )
+    storage = station.slots.create(code="S1", zone="A", cabinet="A", kind="storage")
+    foreign = other.slots.create(code="B1", zone="B", cabinet="B", kind="buffer")
+    user = django_user_model.objects.create_user(username="batch-reviewer")
+    Membership.objects.create(station=station, user=user, role="reviewer")
+    client = Client()
+    client.force_login(user)
+    ids = [str(slot.pk) for slot in (local, occupied, foreign, storage)]
+    payload = {"slot_ids": [*ids, ids[0]], "enabled": False, "reason": "批量测试"}
+    url = "/api/v1/stations/batch/actions/buffer.toggle"
+    options = {"content_type": "application/json", "HTTP_IDEMPOTENCY_KEY": str(uuid4())}
+    response = client.post(url, payload, **options)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["succeeded"] == ids[:1]
+    assert [(item["id"], item["code"]) for item in data["failed"]] == list(
+        zip(ids[1:], ["SLOT_OCCUPIED", "NOT_FOUND", "NOT_FOUND"], strict=True)
+    )
+    assert client.post(url, payload, **options).json() == data
+    assert Slot.objects.filter(enabled=False).get().pk == local.pk
+    assert Audit.objects.filter(station=station, action="slot.toggle").count() == 1
+
+
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_requests_cannot_reserve_same_storage_slot(django_user_model):
+@pytest.mark.parametrize("competing_action", ["inbound.start", "slot.toggle"])
+def test_concurrent_requests_cannot_reserve_same_storage_slot(django_user_model, competing_action):
     """Exercise row locking with independent PostgreSQL connections."""
     if connection.vendor != "postgresql":
         pytest.skip("row locking requires PostgreSQL")
@@ -102,18 +177,24 @@ def test_concurrent_requests_cannot_reserve_same_storage_slot(django_user_model)
         for index in (1, 2)
     ]
     user = django_user_model.objects.create_user(username="parallel-operator")
-    Membership.objects.create(station=station, user=user, role="operator")
+    Membership.objects.create(station=station, user=user, role="reviewer")
     ready = Barrier(2, timeout=10)
 
-    def submit(buffer):
+    def submit(action_and_buffer):
         """Submit a competing command after both browser sessions are ready."""
         try:
+            action, buffer = action_and_buffer
             client = Client()
             client.force_login(user)
             ready.wait()
+            payload = {"slot_id": str(storage.id)}
+            if action == "slot.toggle":
+                payload.update(enabled=False, reason="并发校验")
+            else:
+                payload.update(barcode=buffer.code, buffer_id=str(buffer.id))
             response = client.post(
-                "/api/v1/stations/parallel/actions/inbound.start",
-                {"barcode": buffer.code, "slot_id": str(storage.id), "buffer_id": str(buffer.id)},
+                f"/api/v1/stations/parallel/actions/{action}",
+                payload,
                 content_type="application/json",
                 HTTP_IDEMPOTENCY_KEY=str(uuid4()),
             )
@@ -122,5 +203,8 @@ def test_concurrent_requests_cannot_reserve_same_storage_slot(django_user_model)
             connections.close_all()
 
     with ThreadPoolExecutor(2) as executor:
-        assert sorted(executor.map(submit, buffers)) == [200, 409]
-    assert Job.objects.filter(station=station).count() == 1
+        actions = zip(["inbound.start", competing_action], buffers, strict=True)
+        assert sorted(executor.map(submit, actions)) == [200, 409]
+    storage.refresh_from_db()
+    assert storage.enabled == bool(storage.reserved_by_id)
+    assert Job.objects.filter(station=station).count() == int(storage.enabled)

@@ -171,6 +171,18 @@ class SlotState(serializers.Serializer):
         choices=("empty", "occupied", "reserved", "disabled", "unknown")
     )
     barcode = serializers.CharField(allow_null=True)
+    device_id = serializers.CharField(allow_null=True)
+    column = serializers.IntegerField(allow_null=True)
+    row = serializers.IntegerField(allow_null=True)
+    max_height_mm = serializers.IntegerField(allow_null=True)
+    display_column = serializers.IntegerField(allow_null=True)
+    display_row = serializers.IntegerField(allow_null=True)
+    display_coordinate = serializers.CharField(allow_null=True)
+    occupancy = serializers.ChoiceField(choices=("empty", "occupied", "unknown"))
+    enabled = serializers.BooleanField()
+    reserved_by = serializers.UUIDField(allow_null=True)
+    allocatable = serializers.BooleanField()
+    observed_at = serializers.DateTimeField(allow_null=True)
 
 
 class StationProjection(serializers.Serializer):

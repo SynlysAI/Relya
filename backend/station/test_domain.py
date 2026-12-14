@@ -199,8 +199,22 @@ class StationDomainTests(TestCase):
 
     def test_demo_topology_has_expected_capacity_and_seed_is_repeatable(self):
         station = seed_demo()
-        self.assertEqual(station.slots.filter(kind=Slot.Kind.STORAGE).count(), 92)
-        self.assertEqual(station.slots.filter(kind=Slot.Kind.BUFFER).count(), 2)
+        slots = station_state(station)["slots"]
+        storage = [slot for slot in slots if slot["kind"] == Slot.Kind.STORAGE]
+        buffers = [slot for slot in slots if slot["kind"] == Slot.Kind.BUFFER]
+        self.assertEqual(len(storage), 92)
+        self.assertEqual(len(buffers), 2)
+        self.assertEqual(
+            {(slot["column"], slot["row"], slot["max_height_mm"]) for slot in storage},
+            {
+                (column, row, height)
+                for columns, rows, height in [(range(1, 5), 14, 50), (range(5, 9), 7, 110),
+                                               (range(9, 11), 4, 200)]
+                for column in columns for row in range(1, rows + 1)
+            },
+        )
+        self.assertTrue(all(slot["device_id"] and slot["display_coordinate"] for slot in storage))
+        self.assertTrue(all(slot["column"] is None for slot in buffers))
         station.slots.filter(barcode="MAT-0001").update(barcode=None)
         self.assertEqual(seed_demo().pk, station.pk)
         self.assertFalse(station.slots.filter(barcode="MAT-0001").exists())

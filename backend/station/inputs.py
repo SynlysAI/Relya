@@ -74,6 +74,22 @@ class Control(ActionInput):
 
 class SlotToggle(ActionInput):
     slot_id = serializers.UUIDField()
+    enabled = serializers.BooleanField(required=False)
+    reason = serializers.CharField(required=False, max_length=120)
+
+    def validate(self, attrs):
+        if "enabled" in attrs and "reason" not in attrs:
+            raise serializers.ValidationError({"reason": "请填写操作原因"})
+        return attrs
+
+
+class BufferToggle(ActionInput):
+    slot_ids = serializers.ListField(child=serializers.UUIDField(), min_length=1, max_length=100)
+    enabled = serializers.BooleanField()
+    reason = serializers.CharField(max_length=120)
+
+    def validate_slot_ids(self, value):
+        return list(dict.fromkeys(value))
 
 
 class Retry(ActionInput):
@@ -111,6 +127,7 @@ ACTION_SPECS = {
     "alarm.resolve": (AlarmDecision, OPERATION),
     "control": (Control, REVIEW),
     "slot.toggle": (SlotToggle, REVIEW),
+    "buffer.toggle": (BufferToggle, REVIEW),
     "outbox.retry": (Retry, REVIEW),
     "simulator.configure": (Simulator, MANAGE),
 }
