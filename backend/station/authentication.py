@@ -3,6 +3,7 @@
 from django.conf import settings
 from django.contrib.auth import BACKEND_SESSION_KEY, get_user_model
 from django.contrib.auth.backends import BaseBackend
+from drf_spectacular.authentication import SessionScheme
 from rest_framework.authentication import SessionAuthentication
 
 PLANE_SESSION_BACKEND = "station.authentication.PlaneSessionBackend"
@@ -45,3 +46,9 @@ class WorkbenchSessionAuthentication(SessionAuthentication):
         if workbench_user(request._request) is None:
             return None
         return super().authenticate(request)
+
+
+class WorkbenchSessionScheme(SessionScheme):
+    """在站点接口的 OpenAPI 描述中声明工作台会话 Cookie。"""
+
+    target_class = WorkbenchSessionAuthentication
