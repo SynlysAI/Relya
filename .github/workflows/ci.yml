@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Django / PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: relya
+          POSTGRES_USER: relya
+          POSTGRES_PASSWORD: local-ci-postgres
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U relya -d relya"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      DJANGO_SECRET_KEY: local-ci-django-key
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: "0.12.6"
+          python-version: "3.13"
+      - name: Set the database URL
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: printf 'DATABASE_URL=postgresql://relya:local-ci-postgres@127.0.0.1:%s/relya\n' "$POSTGRES_PORT" >> "$GITHUB_ENV"
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run python manage.py makemigrations --check --dry-run
+      - run: uv run python manage.py spectacular --validate --fail-on-warn --file /tmp/relya-openapi.yaml
+      - run: uv run pytest
+
+  browser:
+    name: Web / Compose / Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RELYA_WEB_PORT: "13310"
+      RELYA_E2E_URL: http://127.0.0.1:13310
+      RELYA_DEMO_USER: e2e
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22.22.1"
+      - run: npm install --global pnpm@11.10.0
+      - working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm exec playwright install --with-deps chromium
+      - name: Prepare disposable credentials
+        run: |
+          for name in POSTGRES_PASSWORD DJANGO_SECRET_KEY RELYA_DEMO_PASSWORD; do
+            value="$(openssl rand -hex 32)"
+            printf '::add-mask::%s\n' "$value"
+            printf '%s=%s\n' "$name" "$value" >> "$GITHUB_ENV"
+          done
+      - name: Start and seed the Compose stack
+        run: |
+          docker compose -p relya-ci up -d --build --wait --wait-timeout 120
+          docker compose -p relya-ci exec -T -e RELYA_DEMO_PASSWORD api python manage.py seed_demo --username "$RELYA_DEMO_USER"
+          curl --fail "$RELYA_E2E_URL/api/v1/health"
+      - working-directory: web
+        run: pnpm test:e2e
+      - name: Collect Compose logs on failure
+        if: failure() && env.RELYA_DEMO_PASSWORD != ''
+        run: docker compose -p relya-ci logs --tail=80
+      - name: Remove the Compose stack
+        if: always() && env.RELYA_DEMO_PASSWORD != ''
+        run: docker compose -p relya-ci down --volumes

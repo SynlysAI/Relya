@@ -1,0 +1,109 @@
+name: relya
+
+x-backend: &backend
+  image: relya-backend:local
+  environment:
+    DATABASE_URL: "postgresql://relya:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/relya"
+    REDIS_URL: redis://redis:6379/0
+    DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:?set DJANGO_SECRET_KEY in .env}"
+    DJANGO_ALLOWED_HOSTS: "${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}"
+    DJANGO_CSRF_TRUSTED_ORIGINS: "${DJANGO_CSRF_TRUSTED_ORIGINS:-}"
+    DJANGO_DEBUG: "${DJANGO_DEBUG:-0}"
+    DJANGO_SECURE_COOKIES: "${DJANGO_SECURE_COOKIES:-0}"
+    DJANGO_BEHIND_PROXY: "${DJANGO_BEHIND_PROXY:-0}"
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: relya
+      POSTGRES_USER: relya
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  migrate:
+    <<: *backend
+    build:
+      context: .
+      target: backend
+    command: ["python", "manage.py", "migrate", "--noinput"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *backend
+    pull_policy: never
+    command:
+      - sh
+      - -ec
+      - |
+        python manage.py collectstatic --noinput
+        exec gunicorn relya.wsgi:application --bind 0.0.0.0:8000 --access-logfile -
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  worker:
+    <<: *backend
+    pull_policy: never
+    command: ["celery", "-A", "relya", "worker", "-l", "info", "--concurrency", "2"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  beat:
+    <<: *backend
+    pull_policy: never
+    command: ["celery", "-A", "relya", "beat", "-l", "info", "--schedule", "/tmp/relya-celerybeat"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      target: web
+    ports:
+      - "${RELYA_LISTEN_ADDR:-127.0.0.1}:${RELYA_WEB_PORT:-3310}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  db-data:
+  redis-data:
