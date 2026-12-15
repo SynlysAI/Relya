@@ -44,6 +44,17 @@ Relya 会话最长 24 小时，退出只结束 Relya 会话。Plane 停用账号
 
 本地演示使用默认的 `RELYA_AUTH_MODE=local`。设置 `DJANGO_DEBUG=1` 后，开发环境也可用 HTTP 连接回环地址上的 Plane 实例。
 
+## 对接 Plane 物料接口
+
+站端事实按 `plane-material.v1` 投递到 Plane，默认使用模拟接收端。正式环境在 `.env` 设置以下变量，并在 `/admin/` 为站点填写 Plane 站端与库位标识、为条码登记批次绑定；未绑定的条码不会猜测批次，事件保留待核对。契约取舍见 [M3 契约冻结记录](docs/m3-plane-material-contract.md)。
+
+| 变量 | 设置 |
+| --- | --- |
+| `RELYA_MATERIAL_SINK` | `plane` |
+| `PLANE_MATERIAL_BASE_URL` | Relya 后端可访问的 Plane HTTPS 源地址 |
+| `PLANE_MATERIAL_WORKSPACE` | 工作区 slug |
+| `PLANE_MATERIAL_TOKEN` | 按工作区签发的站端集成凭据 |
+
 ## 容器运维
 
 健康检查和日志查询可以直接在项目目录运行。
