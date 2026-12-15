@@ -1,7 +1,7 @@
 import type { ColumnDef } from '@tanstack/react-table';
-import { useState, type FormEvent } from 'react';
-import type { Job, Slot, StationState } from './api';
-import { DataTable, label, PageHeading, Section, Status, time, useWorkspace } from './ui';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { errorMessage, request, stationPath, type Job, type ReturnSource, type Slot, type StationState } from './api';
+import { DataTable, label, Notice, PageHeading, Section, Status, time, useWorkspace } from './ui';
 
 const canCancel = ['pending', 'awaiting_confirmation', 'running', 'awaiting_review'];
 
@@ -12,7 +12,9 @@ function read(form: FormData, name: string): string {
 
 function SlotOptions({ slots, placeholder = '请选择库位' }: { slots: Slot[]; placeholder?: string }) {
   return <><option value="">{placeholder}</option>
-    {slots.map((slot) => <option key={slot.id} value={slot.id}>{slot.code} · {slot.zone}</option>)}
+    {slots.map((slot) => <option key={slot.id} value={slot.id}>
+      {slot.code} · {label(slot.status)}{slot.kind === 'buffer' && slot.barcode && ` · ${slot.barcode}`}
+    </option>)}
   </>;
 }
 
@@ -30,47 +32,182 @@ function CancelJob({ job }: { job: Job }) {
 }
 
 export function Transfer({ mode }: { mode: 'inbound' | 'outbound' }) {
+  return mode === 'inbound' ? <Receive /> : <Outbound />;
+}
+
+function Receive() {
   const [returning, setReturning] = useState(false);
   const { state, operate, act, busy } = useWorkspace();
-  const kind = mode === 'outbound' ? mode : returning ? 'return' : 'inbound';
+  const kind = returning ? 'return' : 'inbound';
   const title = label(kind);
-  const slots = state.slots.filter((slot) => slot.allocatable);
-  const [reference, setReference] = useState('');
-  const [barcodes, setBarcodes] = useState('');
+  const scan = useRef<HTMLInputElement>(null);
+  const handoff = useRef<HTMLSelectElement>(null);
+  const lookup = useRef<AbortController | null>(null);
+  const [barcode, setBarcode] = useState('');
+  const [source, setSource] = useState<ReturnSource>();
+  const [lookingUp, setLookingUp] = useState(false);
+  const [submitted, setSubmitted] = useState<Job>();
+  const [feedback, setFeedback] = useState('');
+  const [failure, setFailure] = useState('');
   const jobs = state.jobs.filter((job) => job.kind === kind);
+  const current = submitted?.status === 'completed'
+    ? submitted
+    : state.jobs.find((job) => job.id === submitted?.id) ?? submitted;
+  const active = current?.kind === kind && ['pending', 'awaiting_confirmation'].includes(current.status);
+
+  useEffect(() => {
+    scan.current?.focus();
+    return () => lookup.current?.abort();
+  }, [kind]);
+
+  useEffect(() => {
+    if (busy || current?.kind !== kind || current.status !== 'completed') return;
+    setSubmitted(undefined);
+    setFailure('');
+    const confirmedBarcode = current.lines[0]?.barcode;
+    if (!barcode || confirmedBarcode === barcode.trim()) {
+      setBarcode('');
+      setSource(undefined);
+      scan.current?.form?.reset();
+      scan.current?.focus();
+    }
+    setFeedback(`${confirmedBarcode} 已完成${title}。`);
+  }, [barcode, busy, current, kind, title]);
+
+  async function checkScan() {
+    if (!barcode.trim() || active || lookingUp) return;
+    setFailure('');
+    if (!returning) {
+      handoff.current?.focus();
+      return;
+    }
+    const operation = new AbortController();
+    lookup.current = operation;
+    setLookingUp(true);
+    setSource(undefined);
+    try {
+      const params = new URLSearchParams({ barcode: barcode.trim() });
+      const response = await request<ReturnSource>(`${stationPath(state.station.id)}/returns/source?${params}`, {
+        signal: operation.signal,
+      });
+      if (!operation.signal.aborted) {
+        setSource(response);
+        handoff.current?.focus();
+      }
+    } catch (error) {
+      if (!operation.signal.aborted) setFailure(errorMessage(error));
+    } finally {
+      if (!operation.signal.aborted) setLookingUp(false);
+    }
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    if (kind === 'outbound') {
-      const scanned = [...new Set(barcodes.split(/[\n\r,，]+/).map((value) => value.trim()).filter(Boolean))];
-      if (!scanned.length || !reference.trim()) return;
-      if (await act('outbound.start', { reference: reference.trim(), barcodes: scanned })) {
-        setReference('');
-        setBarcodes('');
-      }
+    if (active || !barcode.trim()) return;
+    if (returning && !source) {
+      await checkScan();
       return;
     }
-    const barcode = read(data, 'barcode');
-    if (!barcode) return;
-    const payload = { barcode, slot_id: read(data, 'slot_id'), buffer_id: read(data, 'buffer_id') };
-    if (await act(`${kind}.start`, kind === 'return' ? { ...payload, reference: read(data, 'reference') } : payload)) {
-      form.reset();
-      form.querySelector<HTMLInputElement>('[name="barcode"]')?.focus();
+    const data = new FormData(event.currentTarget);
+    const payload = {
+      barcode: barcode.trim(), slot_id: read(data, 'slot_id'), buffer_id: read(data, 'buffer_id'),
+    };
+    setFailure('');
+    setFeedback('');
+    await act<{ job: Job }>(`${kind}.start`, source ? {
+      ...payload, reference: source.reference, source_line_id: source.line_id,
+    } : payload, { onSuccess: ({ job }) => setSubmitted(job), onError: setFailure });
+  }
+
+  function switchMode(next: boolean) {
+    if (returning === next) return;
+    lookup.current?.abort();
+    setLookingUp(false);
+    setSource(undefined);
+    setFeedback('');
+    setFailure('');
+    setReturning(next);
+  }
+
+  async function confirm(job: Job) {
+    setFailure('');
+    setFeedback('');
+    setSubmitted(job);
+    await act<{ job: Job }>(`${job.kind}.confirm`, { job_id: job.id }, {
+      onSuccess: ({ job: confirmed }) => setSubmitted(confirmed),
+      onError: setFailure,
+    });
+  }
+
+  return <>
+    <PageHeading title="入库与退回">
+      <div className="segment">
+        <button type="button" disabled={busy || active} aria-pressed={!returning} onClick={() => switchMode(false)}>入库</button>
+        <button type="button" disabled={busy || active} aria-pressed={returning} onClick={() => switchMode(true)}>退回</button>
+      </div>
+    </PageHeading>
+    {operate && <Section title={title} actions={<Status value={state.station.status} />}>
+      <form className="section-form" onSubmit={submit}>
+        <label>物料条码<input ref={scan} name="barcode" required autoComplete="off" maxLength={120}
+          value={barcode} readOnly={busy || active} onChange={(event) => {
+            lookup.current?.abort();
+            setLookingUp(false);
+            setSource(undefined);
+            setBarcode(event.target.value);
+            setFailure('');
+          }} onKeyDown={(event) => {
+            if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              void checkScan();
+            }
+          }} /></label>
+        {returning && <button type="button" disabled={busy || active || lookingUp || !barcode.trim()}
+          onClick={() => void checkScan()}>{lookingUp ? '核对中…' : '核对条码'}</button>}
+        <label>交接位<select ref={handoff} name="buffer_id" required defaultValue="" disabled={busy || active}>
+          <SlotOptions slots={state.slots.filter((slot) => slot.kind === 'buffer')} placeholder="请选择交接位" />
+        </select></label>
+        <label>目标库位<select name="slot_id" required defaultValue="" disabled={busy || active}>
+          <SlotOptions slots={state.slots.filter((slot) => slot.kind === 'storage')} placeholder="请选择目标库位" />
+        </select></label>
+        <button type="submit" className="primary" disabled={busy || active || lookingUp || (returning && !source)}>
+          开始{title}
+        </button>
+      </form>
+      {source && <p className="receipt-detail" role="status">
+        原领用单 <code>{source.reference}</code> · 出库位 <code>{source.slot_code}</code> · 原出库作业 <code>{source.job_id}</code>
+      </p>}
+      {failure && <div className="receipt-feedback"><Notice error>{failure}</Notice></div>}
+      {current?.kind === kind && current.status === 'failed' && !failure && <div className="receipt-feedback">
+        <Notice error>搬运未完成。请查看告警并核对交接位与目标库位后重试。</Notice>
+      </div>}
+      {feedback && <div className="receipt-feedback"><Notice>{feedback}</Notice></div>}
+    </Section>}
+    <Section title={`${title}任务`}>
+      <TransferJobs jobs={jobs} confirmReceipt={confirm} />
+    </Section>
+  </>;
+}
+
+function Outbound() {
+  const { state, operate, act, busy } = useWorkspace();
+  const [reference, setReference] = useState('');
+  const [barcodes, setBarcodes] = useState('');
+  const jobs = state.jobs.filter((job) => job.kind === 'outbound');
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const scanned = [...new Set(barcodes.split(/[\n\r,，]+/).map((value) => value.trim()).filter(Boolean))];
+    if (!scanned.length || !reference.trim()) return;
+    if (await act('outbound.start', { reference: reference.trim(), barcodes: scanned })) {
+      setReference('');
+      setBarcodes('');
     }
   }
 
   return <>
-    <PageHeading title={mode === 'inbound' ? '入库与退回' : '出库'}>
-      {mode === 'inbound' && <div className="segment">
-        <button type="button" aria-pressed={!returning} onClick={() => setReturning(false)}>入库</button>
-        <button type="button" aria-pressed={returning} onClick={() => setReturning(true)}>退回</button>
-      </div>}
-    </PageHeading>
-    {operate && <Section title={kind === 'outbound' ? '领用出库' : title}>
-      <form key={kind} className="section-form" onSubmit={submit}>
-        {kind === 'outbound' ? <>
+    <PageHeading title="出库" />
+    {operate && <Section title="领用出库">
+      <form className="section-form" onSubmit={submit}>
           <label>领用单<input name="reference" list="outbound-intents" value={reference} required maxLength={120}
             onChange={(event) => {
               const value = event.target.value;
@@ -81,36 +218,37 @@ export function Transfer({ mode }: { mode: 'inbound' | 'outbound' }) {
           <datalist id="outbound-intents">{state.intents.map((intent) => <option key={intent.reference} value={intent.reference} />)}</datalist>
           <label className="wide-field">物料条码<textarea name="barcodes" rows={3} value={barcodes}
             onChange={(event) => setBarcodes(event.target.value)} required placeholder="每行一个条码" /></label>
-        </> : <>
-          <label>物料条码<input name="barcode" required autoComplete="off" maxLength={120} /></label>
-          {kind === 'return' && <label>领用单<input name="reference" required maxLength={120} /></label>}
-          <label>存储位<select name="slot_id" required defaultValue="">
-            <SlotOptions slots={slots.filter((slot) => slot.kind === 'storage')} placeholder="请选择存储位" />
-          </select></label>
-          <label>缓冲位<select name="buffer_id" required defaultValue="">
-            <SlotOptions slots={slots.filter((slot) => slot.kind === 'buffer')} placeholder="请选择缓冲位" />
-          </select></label>
-        </>}
-        <button type="submit" className="primary" disabled={busy}>开始{title}</button>
+        <button type="submit" className="primary" disabled={busy}>开始出库</button>
       </form>
     </Section>}
-    <Section title={`${title}任务`}>
+    <Section title="出库任务">
       <TransferJobs jobs={jobs} />
     </Section>
   </>;
 }
 
-function TransferJobs({ jobs }: { jobs: Job[] }) {
+function TransferJobs({ jobs, confirmReceipt }: { jobs: Job[]; confirmReceipt?: (job: Job) => Promise<void> }) {
   const { state, operate, act, busy } = useWorkspace();
   const slots = new Map(state.slots.map((slot) => [slot.id, slot.code]));
   const columns: ColumnDef<Job, unknown>[] = [
-    { header: '单据', accessorKey: 'reference', cell: ({ row }) => <code>{row.original.reference || '—'}</code> },
+    { header: '单据', accessorKey: 'reference', cell: ({ row }) => {
+      const source = row.original.lines[0]?.return_source;
+      return <>
+        <code>{row.original.reference || '—'}</code>
+        {source && <div className="muted" title={source.job_id}>原出库 {source.slot_code} · {source.job_id.slice(0, 8)}</div>}
+      </>;
+    } },
     { header: '任务状态', accessorKey: 'status', cell: ({ row }) => <Status value={row.original.status} /> },
     { header: '物料', id: 'lines', cell: ({ row }) => {
       const job = row.original;
       return <ul className="job-lines">
         {job.lines.map((line) => <li key={line.id}>
-          <code>{line.barcode || '—'}</code><span>{line.slot_id && slots.get(line.slot_id)}</span><Status value={line.status} />
+          <code>{line.barcode || '—'}</code>
+          {job.kind !== 'outbound' && line.buffer_id && <span>{slots.get(line.buffer_id)} →</span>}
+          <span>{line.slot_id && slots.get(line.slot_id)}</span>
+          {job.kind === 'outbound' ? <Status value={line.status} /> : <span className="muted">
+            {line.status === 'pending' ? '等待模拟搬运回报' : line.status === 'awaiting_confirmation' ? '模拟搬运已到位' : label(line.status)}
+          </span>}
           {operate && job.kind === 'outbound' && line.status === 'awaiting_confirmation' && <button
             className="compact" type="button" disabled={busy} onClick={() =>
               void act('outbound.confirm', { job_id: job.id, line_id: line.id })}>确认出库</button>}
@@ -123,11 +261,11 @@ function TransferJobs({ jobs }: { jobs: Job[] }) {
     id: 'actions', header: '操作', cell: ({ row }) => {
       const job = row.original;
       return <div className="actions">
-        {job.kind !== 'outbound' && job.status === 'awaiting_confirmation' && <button className="compact primary"
-          type="button" disabled={busy} onClick={() => void act(`${job.kind}.confirm`, { job_id: job.id })}>
+        {confirmReceipt && job.status === 'awaiting_confirmation' && <button className="compact primary"
+          type="button" disabled={busy} onClick={() => void confirmReceipt(job)}>
           确认{label(job.kind)}
         </button>}
-        <CancelJob job={job} />
+        {(job.kind === 'outbound' || job.status === 'pending') && <CancelJob job={job} />}
       </div>;
     },
   });

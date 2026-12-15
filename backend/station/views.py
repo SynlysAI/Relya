@@ -29,7 +29,7 @@ from rest_framework.views import APIView
 
 from . import services
 from .authentication import PLANE_SESSION_BACKEND, workbench_user
-from .inputs import ACTION_SPECS
+from .inputs import ACTION_SPECS, OPERATION, ScannedBarcode
 from .models import ActionReceipt, Membership, Station
 from .plane_auth import PlaneLoginError, authenticate_plane, resolve_plane_identity
 
@@ -218,6 +218,33 @@ class StationState(StationView):
         state = services.station_state(station)
         state["station"]["role"] = station_role(request.user, station)
         return Response(state)
+
+
+class ReturnSource(StationView):
+    @extend_schema(
+        parameters=[ScannedBarcode],
+        responses={
+            200: inline_serializer("ReturnSource", {
+                "job_id": serializers.UUIDField(),
+                "line_id": serializers.UUIDField(),
+                "reference": serializers.CharField(),
+                "slot_code": serializers.CharField(),
+            }),
+            400: OpenApiTypes.OBJECT, 403: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT,
+        },
+    )
+    def get(self, request, slug):
+        """Look up the original outbound line for the scanned return barcode."""
+        station = get_object_or_404(station_queryset(request.user), slug=slug)
+        if station_role(request.user, station) not in OPERATION:
+            return Response({"code": "forbidden", "message": "无权核对退回来源"}, status=403)
+        form = ScannedBarcode(data=request.query_params)
+        if not form.is_valid():
+            return Response({"code": "invalid_input", "message": "请检查扫码条码"}, status=400)
+        try:
+            return Response(services.return_source(station, form.validated_data["barcode"]))
+        except services.DomainError as error:
+            return Response({"code": error.code, "message": error.message}, status=error.status)
 
 
 class StationAction(StationView):

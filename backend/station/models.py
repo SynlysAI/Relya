@@ -196,12 +196,20 @@ class JobLine(models.Model):
     buffer = models.ForeignKey(
         Slot, null=True, blank=True, on_delete=models.PROTECT, related_name="buffer_lines"
     )
+    source_line = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.RESTRICT, related_name="return_lines"
+    )
     position = models.PositiveIntegerField(default=0)
 
     class Meta:
         ordering = ("position",)
         constraints: ClassVar = [
-            models.UniqueConstraint(fields=["job", "barcode"], name="station_unique_job_barcode")
+            models.UniqueConstraint(fields=["job", "barcode"], name="station_unique_job_barcode"),
+            models.UniqueConstraint(
+                fields=["source_line"],
+                condition=Q(status="completed"),
+                name="station_one_return_per_outbound_line",
+            ),
         ]
 
 

@@ -14,14 +14,23 @@ class ActionInput(serializers.Serializer):
         return super().to_internal_value(data)
 
 
-class Inbound(ActionInput):
+class ScannedBarcode(ActionInput):
     barcode = serializers.CharField(max_length=120)
+
+
+class Inbound(ScannedBarcode):
     slot_id = serializers.UUIDField()
     buffer_id = serializers.UUIDField()
 
 
 class Return(Inbound):
     reference = serializers.CharField(max_length=120)
+    source_line_id = serializers.UUIDField(required=False)
+
+
+class SimulatedBuffer(ActionInput):
+    buffer_id = serializers.UUIDField()
+    barcode = serializers.CharField(max_length=120, allow_null=True)
 
 
 class JobAction(ActionInput):
@@ -130,4 +139,5 @@ ACTION_SPECS = {
     "buffer.toggle": (BufferToggle, REVIEW),
     "outbox.retry": (Retry, REVIEW),
     "simulator.configure": (Simulator, MANAGE),
+    "simulator.buffer": (SimulatedBuffer, MANAGE),
 }

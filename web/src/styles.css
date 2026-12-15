@@ -250,6 +250,9 @@ code { overflow-wrap: anywhere; }
 }
 .inline-confirmation { align-items: center; }
 .simulator { border-top: 1px solid var(--border); }
+.simulator-buffer { padding: 11px 0 0; }
+.receipt-detail, .receipt-feedback { margin: 0 16px 12px; overflow-wrap: anywhere; }
+.receipt-detail { font-size: 13px; color: var(--secondary); }
 .checkbox-group { padding: 9px 0 0; gap: 8px 18px; }
 .segment { display: inline-flex; padding: 2px; border: 1px solid var(--border); background: var(--quiet); border-radius: 7px; }
 .segment button {

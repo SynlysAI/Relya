@@ -1,37 +1,64 @@
+import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
+import type { StationState } from '../src/api';
 
-async function signIn(page: Page) {
+async function signIn(page: Page, username = process.env.RELYA_DEMO_USER || 'operator') {
   const password = process.env.RELYA_DEMO_PASSWORD;
   if (!password) throw new Error('Set RELYA_DEMO_PASSWORD and seed the dedicated test station.');
   await page.goto('/');
-  await page.getByLabel('用户名').fill(process.env.RELYA_DEMO_USER || 'operator');
+  await page.getByLabel('用户名').fill(username);
   await page.getByLabel('密码').fill(password);
   await page.getByLabel('密码').press('Enter');
   await expect(page.getByRole('heading', { name: '站端总览', exact: true })).toBeVisible();
 }
 
+async function stationState(page: Page): Promise<StationState> {
+  const response = await page.request.get('/api/v1/stations/demo/state');
+  expect(response.ok()).toBeTruthy();
+  return response.json();
+}
+
+async function action(page: Page, name: string, data: object, key = randomUUID() as string) {
+  const token = (await page.context().cookies()).find(({ name }) => name === 'csrftoken');
+  return page.request.post(`/api/v1/stations/demo/actions/${name}`, {
+    data, headers: { 'X-CSRFToken': token!.value, 'Idempotency-Key': key },
+  });
+}
+
 test('operator stores an item and confirms outbound handoff', async ({ page }) => {
   await signIn(page);
-  const stateResponse = await page.request.get('/api/v1/stations/demo/state');
-  const state = await stateResponse.json();
-  const storage = state.slots.find((slot: { kind: string; status: string }) =>
-    slot.kind === 'storage' && slot.status === 'empty',
-  );
-  const buffer = state.slots.find((slot: { kind: string; status: string }) =>
-    slot.kind === 'buffer' && slot.status === 'empty',
-  );
+  const state = await stationState(page);
+  const storage = state.slots.find((slot) => slot.kind === 'storage' && slot.allocatable)!;
+  const buffer = state.slots.find((slot) => slot.kind === 'buffer' && slot.allocatable)!;
   const barcode = `E2E-${Date.now()}`;
+  await page.getByText('模拟器设置').click();
+  await page.getByLabel('模拟交接位').selectOption(buffer.id);
+  await page.getByLabel('模拟条码').fill(barcode);
+  await page.getByRole('button', { name: '模拟放板' }).click();
+  await expect.poll(async () => (await stationState(page)).slots.find(({ id }) => id === buffer.id)?.barcode)
+    .toBe(barcode);
   await page.getByRole('link', { name: '入库与退回' }).click();
-  await page.getByLabel('物料条码').fill(barcode);
-  await page.getByLabel('存储位').selectOption(storage.id);
-  await page.getByLabel('缓冲位').selectOption(buffer.id);
+  const scan = page.getByLabel('物料条码');
+  await expect(scan).toBeFocused();
+  await scan.fill(barcode);
+  await scan.press('Enter');
+  await expect(page.getByLabel('交接位')).toBeFocused();
+  await page.getByLabel('交接位').selectOption(buffer.id);
+  await page.getByLabel('目标库位').selectOption(storage.id);
   await page.getByRole('button', { name: '开始入库' }).click();
-  await page.getByRole('button', { name: '确认入库' }).click({ timeout: 12_000 });
-  await expect.poll(async () => {
-    const response = await page.request.get('/api/v1/stations/demo/state');
-    const value = await response.json();
-    return value.slots.find((slot: { id: string }) => slot.id === storage.id)?.barcode;
-  }).toBe(barcode);
+  const confirm = page.getByRole('button', { name: '确认入库' });
+  await expect(confirm).toBeVisible({ timeout: 12_000 });
+  const moved = await stationState(page);
+  expect(moved.slots.find(({ id }) => id === buffer.id)).toMatchObject({ barcode: null, status: 'reserved' });
+  expect(moved.slots.find(({ id }) => id === storage.id)).toMatchObject({ barcode, status: 'reserved' });
+  expect(moved.outbox).toEqual(state.outbox);
+  await confirm.click();
+  await expect(page.getByText(`${barcode} 已完成入库。`)).toBeVisible();
+  await expect(scan).toHaveValue('');
+  await expect(scan).toBeFocused();
+  const stored = await stationState(page);
+  expect(stored.slots.find(({ id }) => id === storage.id)).toMatchObject({ barcode, status: 'occupied' });
+  expect(stored.outbox).toEqual(state.outbox);
 
   await page.getByRole('link', { name: '出库', exact: true }).click();
   await page.getByLabel('领用单').fill('OUT-1001');
@@ -43,6 +70,144 @@ test('operator stores an item and confirms outbound handoff', async ({ page }) =
     const value = await response.json();
     return value.outbox.some((item: { kind: string }) => item.kind === 'OUT');
   }).toBe(true);
+});
+
+test('M2 rejects invalid inbound and retries a committed request with the same key', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 860 });
+  await signIn(page);
+  const state = await stationState(page);
+  const buffer = state.slots.find((slot) => slot.kind === 'buffer' && slot.allocatable)!;
+  const occupied = state.slots.find((slot) => slot.kind === 'storage' && slot.status === 'occupied')!;
+  const storage = state.slots.find((slot) => slot.zone === 'C' && slot.allocatable)!;
+  const barcode = `RETRY-${Date.now()}`;
+  await page.goto('/stations/demo/inbound');
+  const scan = page.getByLabel('物料条码');
+  const handoff = page.getByLabel('交接位');
+  const target = page.getByLabel('目标库位');
+  const start = page.getByRole('button', { name: '开始入库' });
+  await scan.fill(barcode);
+  await handoff.selectOption(buffer.id);
+  await target.selectOption(storage.id);
+  await start.click();
+  await expect(page.getByRole('alert')).toContainText('交接位无料');
+  await expect(scan).toHaveValue(barcode);
+  await expect(handoff).toHaveValue(buffer.id);
+  await expect(target).toHaveValue(storage.id);
+
+  expect((await action(page, 'simulator.buffer', { buffer_id: buffer.id, barcode })).ok()).toBeTruthy();
+  await target.selectOption(occupied.id);
+  await start.click();
+  await expect(page.getByRole('alert')).toContainText(`目标库位 ${occupied.code} 已被占用`);
+  const stocktake = await action(page, 'stocktake.start', { scope: storage.zone });
+  expect(stocktake.ok()).toBeTruthy();
+  await target.selectOption(storage.id);
+  await start.click();
+  await expect(page.getByRole('alert')).toContainText(`目标库位 ${storage.code} 已被预留`);
+  expect((await action(page, 'job.cancel', { job_id: (await stocktake.json()).job.id })).ok()).toBeTruthy();
+
+  expect((await action(page, 'simulator.configure', { online: false })).ok()).toBeTruthy();
+  await start.click();
+  await expect(page.getByRole('alert')).toContainText('站点离线');
+  await expect(scan).toHaveValue(barcode);
+  await expect(handoff).toHaveValue(buffer.id);
+  await expect(target).toHaveValue(storage.id);
+  expect((await action(page, 'simulator.configure', { online: true })).ok()).toBeTruthy();
+
+  const url = '**/api/v1/stations/demo/actions/inbound.start';
+  let committedKey = '';
+  await page.route(url, async (route) => {
+    const response = await route.fetch();
+    expect(response.ok()).toBeTruthy();
+    committedKey = route.request().headers()['idempotency-key'];
+    await route.abort('failed');
+  }, { times: 1 });
+  await start.click();
+  await expect(page.getByRole('alert')).toContainText('无法连接服务');
+  await expect(scan).toHaveValue(barcode);
+  const retry = page.waitForRequest(url);
+  await start.click();
+  expect((await retry).headers()['idempotency-key']).toBe(committedKey);
+  await expect.poll(async () => (await stationState(page)).jobs.filter((job) =>
+    job.kind === 'inbound' && job.lines.some((line) => line.barcode === barcode)).length).toBe(1);
+  await page.getByRole('button', { name: '确认入库' }).click({ timeout: 12_000 });
+  await expect(scan).toBeFocused();
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
+test('M2 confirms pickup while paused and returns to a linked outbound line exactly once', async ({ page }) => {
+  await signIn(page);
+  await page.getByRole('link', { name: '出库', exact: true }).click();
+  await page.getByLabel('领用单').fill('OUT-1001');
+  await page.getByLabel('物料条码').fill('MAT-0002');
+  await page.getByRole('button', { name: '开始出库' }).click();
+  const pickup = page.getByRole('row').filter({ hasText: 'MAT-0002' }).getByRole('button', { name: '确认出库' });
+  await expect(pickup).toBeVisible({ timeout: 12_000 });
+  expect((await action(page, 'control', { command: 'pause' })).ok()).toBeTruthy();
+  await pickup.click();
+  await expect(pickup).toHaveCount(0);
+  expect((await action(page, 'control', { command: 'resume' })).ok()).toBeTruthy();
+  const state = await stationState(page);
+  const outbound = state.jobs.find((job) => job.kind === 'outbound' &&
+    job.lines.some((line) => line.barcode === 'MAT-0002' && line.status === 'completed'))!;
+  const original = outbound.lines.find((line) => line.barcode === 'MAT-0002')!;
+  const buffer = state.slots.find((slot) => slot.kind === 'buffer' && slot.allocatable)!;
+  expect((await action(page, 'simulator.buffer', { buffer_id: buffer.id, barcode: 'MAT-0002' })).ok()).toBeTruthy();
+  await page.getByRole('link', { name: '入库与退回' }).click();
+  await page.getByRole('button', { name: '退回', exact: true }).click();
+  const scan = page.getByLabel('物料条码');
+  await scan.fill('MAT-0002');
+  await scan.press('Enter');
+  await expect(page.getByText(outbound.id, { exact: true })).toBeVisible();
+  await expect(page.getByText('OUT-1001', { exact: true })).toBeVisible();
+  await expect(page.getByLabel('交接位')).toBeFocused();
+  await page.getByLabel('交接位').selectOption(buffer.id);
+  await page.getByLabel('目标库位').selectOption(original.slot_id!);
+  await page.getByRole('button', { name: '开始退回' }).click();
+  const confirm = page.getByRole('button', { name: '确认退回' });
+  await expect(confirm).toBeVisible({ timeout: 12_000 });
+  const awaiting = await stationState(page);
+  const job = awaiting.jobs.find((entry) => entry.kind === 'return' && entry.status === 'awaiting_confirmation')!;
+  expect(job.lines[0].return_source).toMatchObject({ job_id: outbound.id, line_id: original.id, reference: 'OUT-1001' });
+  expect(awaiting.outbox.filter((event) => event.kind === 'RETURN')).toHaveLength(0);
+  const confirmUrl = '**/api/v1/stations/demo/actions/return.confirm';
+  await page.route(confirmUrl, async (route) => {
+    expect((await route.fetch()).ok()).toBeTruthy();
+    await route.abort('failed');
+  }, { times: 1 });
+  const confirmation = page.waitForRequest(confirmUrl);
+  await confirm.click();
+  const key = (await confirmation).headers()['idempotency-key'];
+  await expect(page.getByText('MAT-0002 已完成退回。')).toBeVisible({ timeout: 12_000 });
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(scan).toBeFocused();
+  const results = await Promise.all([
+    action(page, 'return.confirm', { job_id: job.id }, key),
+    action(page, 'return.confirm', { job_id: job.id }),
+  ]);
+  expect(results.map((result) => result.status())).toEqual([200, 200]);
+  await expect.poll(async () => (await stationState(page)).outbox.filter((event) => event.kind === 'RETURN')
+    .map((event) => event.status)).toEqual(['delivered']);
+});
+
+test('M2 viewer is denied intake actions and return-source lookup', async ({ page }) => {
+  const viewer = process.env.RELYA_E2E_VIEWER;
+  test.skip(!viewer, 'Requires the M2 acceptance viewer');
+  await signIn(page, viewer);
+  await page.goto('/stations/demo/inbound');
+  await expect(page.getByRole('heading', { name: '入库与退回' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '开始入库' })).toHaveCount(0);
+  const state = await stationState(page);
+  const jobId = state.jobs.find((entry) => entry.kind === 'return')?.id ?? randomUUID();
+  for (const [name, data] of Object.entries({
+    'inbound.start': { barcode: 'UNAUTHORIZED' },
+    'return.start': { barcode: 'UNAUTHORIZED' },
+    'return.confirm': { job_id: jobId },
+    'simulator.buffer': { barcode: 'UNAUTHORIZED' },
+  })) {
+    expect((await action(page, name, data)).status()).toBe(403);
+  }
+  expect((await page.request.get('/api/v1/stations/demo/returns/source?barcode=MAT-0002')).status()).toBe(403);
+  expect((await stationState(page)).jobs.map(({ id }) => id)).toEqual(state.jobs.map(({ id }) => id));
 });
 
 for (const width of [390, 768, 1440]) {

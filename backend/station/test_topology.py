@@ -9,8 +9,8 @@ from station.services import seed_demo
 @pytest.mark.django_db(transaction=True)
 def test_legacy_topology_migration_preserves_slot_identity_and_history():
     previous = ("station", "0003_plane_identity")
-    current = ("station", "0004_slot_topology")
     executor = MigrationExecutor(connection)
+    latest = executor.loader.graph.leaf_nodes()
     executor.migrate([previous])
     old = executor.loader.project_state([previous]).apps
     try:
@@ -27,7 +27,7 @@ def test_legacy_topology_migration_preserves_slot_identity_and_history():
         other = slots.create(station=station, kind="storage", code="A-02", zone="A", cabinet="改造柜")
         buffer = slots.create(station=station, kind="buffer", code="BUFFER-01", zone="B", cabinet="B")
 
-        MigrationExecutor(connection).migrate([current])
+        MigrationExecutor(connection).migrate(latest)
         migrated = Slot.objects.get(pk=slot.pk)
         assert (migrated.device_id, migrated.column, migrated.row) == ("DEMO-01", 1, 1)
         assert migrated.barcode == "MAT-LEGACY" and not migrated.enabled
@@ -38,7 +38,7 @@ def test_legacy_topology_migration_preserves_slot_identity_and_history():
         assert seed_demo().pk == station.pk
         assert Slot.objects.filter(station_id=station.pk).count() == 3
     finally:
-        MigrationExecutor(connection).migrate([current])
+        MigrationExecutor(connection).migrate(latest)
 
 
 @pytest.mark.django_db

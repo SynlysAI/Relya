@@ -41,6 +41,13 @@ export interface Slot {
 
 export type JobKind = 'inbound' | 'outbound' | 'stocktake' | 'return';
 
+export interface ReturnSource {
+  job_id: string;
+  line_id: string;
+  reference: string;
+  slot_code: string;
+}
+
 export interface Job {
   id: string;
   kind: JobKind;
@@ -49,7 +56,14 @@ export interface Job {
   created_at: string;
   scope?: string;
   observations?: { slot_id: string; code: string; recorded: boolean; barcode: string | null }[];
-  lines: { id: string; barcode: string | null; status: string; slot_id: string | null }[];
+  lines: {
+    id: string;
+    barcode: string | null;
+    status: string;
+    slot_id: string | null;
+    buffer_id: string | null;
+    return_source: ReturnSource | null;
+  }[];
   differences?: {
     slot_id: string;
     code: string;

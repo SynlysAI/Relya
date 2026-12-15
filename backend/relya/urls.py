@@ -14,6 +14,11 @@ urlpatterns = [
     path("api/v1/stations", views.StationList.as_view(), name="stations"),
     path("api/v1/stations/<slug:slug>/state", views.StationState.as_view(), name="station-state"),
     path(
+        "api/v1/stations/<slug:slug>/returns/source",
+        views.ReturnSource.as_view(),
+        name="return-source",
+    ),
+    path(
         "api/v1/stations/<slug:slug>/actions/<str:action>",
         views.StationAction.as_view(),
         name="station-action",

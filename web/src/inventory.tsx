@@ -66,6 +66,26 @@ export function Dashboard() {
           <label><input type="checkbox" checked={simulator.authorize} disabled={busy}
             onChange={(event) => void act('simulator.configure', { authorize: event.target.checked })} />模拟出库授权</label>
         </div>
+        <form className="section-form simulator-buffer" onSubmit={async (event) => {
+          event.preventDefault();
+          const form = event.currentTarget;
+          const fields = new FormData(form, (event.nativeEvent as SubmitEvent).submitter);
+          const barcode = String(fields.get('barcode') ?? '').trim();
+          const loading = fields.get('operation') === 'load';
+          const buffer = form.querySelector('select')!;
+          if (!buffer.reportValidity() || (loading && !barcode)) return;
+          if (await act('simulator.buffer', { buffer_id: buffer.value, barcode: loading ? barcode : null })) {
+            form.reset();
+          }
+        }}>
+          <label>模拟交接位<select name="buffer_id" required defaultValue="">
+            <option value="">请选择交接位</option>
+            {buffers.map((slot) => <option key={slot.id} value={slot.id}>{slot.code} · {label(slot.status)}</option>)}
+          </select></label>
+          <label>模拟条码<input name="barcode" maxLength={120} required autoComplete="off" /></label>
+          <button type="submit" name="operation" value="load" disabled={busy}>模拟放板</button>
+          <button type="submit" name="operation" value="unload" formNoValidate disabled={busy}>模拟取走</button>
+        </form>
       </details>}
     </Section>
     <Section title="进行中任务">

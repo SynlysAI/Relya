@@ -286,7 +286,9 @@ function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () =
       return true;
     } catch (error) {
       if (!active.current) return false;
-      if (error instanceof RequestError && error.status < 500) retryKeys.current.delete(signature);
+      if (error instanceof RequestError && error.status >= 400 && error.status < 500) {
+        retryKeys.current.delete(signature);
+      }
       if (isSessionExpired(error)) sessionEndedRef.current();
       else {
         if (feedback?.onError) feedback.onError(errorMessage(error));

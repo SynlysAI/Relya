@@ -25,6 +25,7 @@ class StationDomainTests(TestCase):
 
     def inbound(self, barcode="BOX-001"):
         """完成一件通用物料的模拟入站。"""
+        self.act("simulator.buffer", buffer_id=self.buffer.pk, barcode=barcode)
         job = self.act(
             "inbound.start",
             barcode=barcode,
@@ -39,6 +40,39 @@ class StationDomainTests(TestCase):
         state = station_state(self.station)
         self.assertEqual(state["slots"][0]["barcode"], "BOX-001")
         self.assertFalse(state["outbox"])
+
+    def test_inbound_requires_buffer_observation_and_device_result_before_confirmation(self):
+        coordinates = {"barcode": "BOX-001", "slot_id": self.storage.pk, "buffer_id": self.buffer.pk}
+        with self.assertRaises(DomainError) as empty:
+            self.act("inbound.start", **coordinates)
+        self.assertEqual(empty.exception.code, "BUFFER_EMPTY")
+        self.assertFalse(self.station.jobs.exists())
+        self.act("simulator.buffer", buffer_id=self.buffer.pk, barcode="BOX-001")
+        job = self.act("inbound.start", **coordinates)["job"]
+        self.buffer.refresh_from_db()
+        self.storage.refresh_from_db()
+        self.assertEqual(self.buffer.barcode, "BOX-001")
+        self.assertIsNone(self.storage.barcode)
+        self.assertEqual(str(self.buffer.reserved_by_id), job["id"])
+        self.assertEqual(self.buffer.reserved_by_id, self.storage.reserved_by_id)
+        with self.assertRaises(DomainError):
+            self.act("inbound.confirm", job_id=job["id"])
+        self.act("control", command="pause")
+        tick()
+        self.assertEqual(self.station.jobs.get().status, "pending")
+        self.act("control", command="resume")
+        tick()
+        self.buffer.refresh_from_db()
+        self.storage.refresh_from_db()
+        self.assertIsNone(self.buffer.barcode)
+        self.assertEqual(self.storage.barcode, "BOX-001")
+        self.assertEqual(str(self.storage.reserved_by_id), job["id"])
+        self.assertEqual(self.station.jobs.get().status, "awaiting_confirmation")
+        self.act("control", command="pause")
+        confirmed = self.act("inbound.confirm", job_id=job["id"])
+        self.assertEqual(confirmed, self.act("inbound.confirm", job_id=job["id"]))
+        self.assertFalse(self.station.slots.filter(reserved_by__isnull=False).exists())
+        self.assertFalse(self.station.outbox.exists())
 
     def test_cancelling_handoff_preserves_physical_occupancy(self):
         self.inbound()
@@ -180,7 +214,9 @@ class StationDomainTests(TestCase):
         Intent.objects.create(station=self.station, reference="ORDER-01", barcodes=["BOX-001"])
         job = self.act("outbound.start", reference="ORDER-01", barcodes=["BOX-001"])["job"]
         tick()
-        self.act("outbound.confirm", job_id=job["id"], line_id=job["lines"][0]["id"])
+        source_job_id, source_line_id = job["id"], job["lines"][0]["id"]
+        self.act("outbound.confirm", job_id=source_job_id, line_id=source_line_id)
+        self.act("simulator.buffer", buffer_id=self.buffer.pk, barcode="BOX-001")
         coordinates = {
             "barcode": "BOX-001",
             "slot_id": str(self.storage.pk),
@@ -188,11 +224,20 @@ class StationDomainTests(TestCase):
         }
         with self.assertRaises(DomainError):
             self.act("return.start", reference="OTHER-ORDER", **coordinates)
+        with self.assertRaises(DomainError) as duplicate:
+            self.act("inbound.start", **coordinates)
+        self.assertEqual(duplicate.exception.code, "RETURN_REQUIRED")
         job = self.act("return.start", reference="ORDER-01", **coordinates)["job"]
+        source = job["lines"][0]["return_source"]
+        self.assertEqual((source["job_id"], source["line_id"]), (source_job_id, source_line_id))
         tick()
+        self.assertFalse(self.station.outbox.filter(kind=Outbox.Kind.RETURN).exists())
+        self.act("return.confirm", job_id=job["id"])
         self.act("return.confirm", job_id=job["id"])
         self.assertEqual(
-            self.station.outbox.get(kind=Outbox.Kind.RETURN).payload["reference"], "ORDER-01"
+            self.station.outbox.get(kind=Outbox.Kind.RETURN).payload,
+            {"barcode": "BOX-001", "reference": "ORDER-01",
+             "source_job_id": source_job_id, "source_line_id": source_line_id},
         )
         count = self.act("stocktake.start", scope="A")["job"]
         self.act(
@@ -200,6 +245,7 @@ class StationDomainTests(TestCase):
         )
         self.act("stocktake.submit", job_id=count["id"])
         self.act("stocktake.approve", job_id=count["id"])
+        self.act("simulator.buffer", buffer_id=self.buffer.pk, barcode="BOX-001")
         with self.assertRaises(DomainError):
             self.act("return.start", reference="ORDER-01", **coordinates)
 

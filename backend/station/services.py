@@ -176,6 +176,10 @@ def _serialize_job(job):
                 "barcode": line.barcode,
                 "status": line.status,
                 "slot_id": str(line.slot_id),
+                "buffer_id": str(line.buffer_id) if line.buffer_id else None,
+                "return_source": (
+                    _serialize_return_source(line.source_line) if line.source_line_id else None
+                ),
             }
             for line in job.lines.all()
         ],
@@ -272,14 +276,11 @@ def station_state(station):
         ]
         if remaining:
             intents.append({"reference": intent.reference, "barcodes": remaining})
-    jobs = list(
-        station.jobs.order_by("-created_at").prefetch_related("lines").filter(status__in=ACTIVE)
+    history = station.jobs.order_by("-created_at").prefetch_related(
+        "lines__source_line__job", "lines__source_line__slot",
     )
-    jobs.extend(
-        station.jobs.order_by("-created_at")
-        .prefetch_related("lines")
-        .exclude(status__in=ACTIVE)[:100]
-    )
+    jobs = list(history.filter(status__in=ACTIVE))
+    jobs.extend(history.exclude(status__in=ACTIVE)[:100])
     return {
         "station": station_summary(station),
         "simulator": {
@@ -325,19 +326,7 @@ def _emit(station, job, kind, payload, occurred_at=None):
     )
 
 
-def _receive_start(station, actor, payload, kind):
-    """验证扫码、缓存位和目标库位后创建入站作业。"""
-    _require_ready(station)
-    storage = _lookup(station.slots.filter(kind=Slot.Kind.STORAGE), payload["slot_id"], "目标库位")
-    buffer = _lookup(station.slots.filter(kind=Slot.Kind.BUFFER), payload["buffer_id"], "缓存位")
-    _available(storage)
-    _available(buffer)
-    barcode = payload["barcode"]
-    reference = payload.get("reference", "")
-    if storage.barcode or buffer.barcode not in (None, barcode):
-        raise DomainError("SLOT_OCCUPIED", "目标库位或缓存位已被占用。")
-    if station.slots.filter(barcode=barcode).exclude(pk=buffer.pk).exists():
-        raise DomainError("BARCODE_EXISTS", "此条码物料已在站内。")
+def _returnable_line(station, barcode):
     last_transfer = (
         JobLine.objects.filter(
             job__station=station,
@@ -345,14 +334,63 @@ def _receive_start(station, actor, payload, kind):
             barcode=barcode,
             status=Job.Status.COMPLETED,
         )
+        .select_related("job", "slot")
         .order_by("-job__created_at", "-job_id")
-        .values_list("job__kind", "job__reference")
         .first()
     )
-    return_required = last_transfer is not None and last_transfer[0] == Job.Kind.OUTBOUND
-    if kind == Job.Kind.RETURN and last_transfer != (Job.Kind.OUTBOUND, reference):
+    if (
+        last_transfer
+        and last_transfer.job.kind == Job.Kind.OUTBOUND
+        and not last_transfer.return_lines.filter(status=Job.Status.COMPLETED).exists()
+    ):
+        return last_transfer
+    return None
+
+
+def _serialize_return_source(line):
+    return {
+        "job_id": str(line.job_id),
+        "line_id": str(line.pk),
+        "reference": line.job.reference,
+        "slot_code": line.slot.code,
+    }
+
+
+def return_source(station, barcode):
+    line = _returnable_line(station, barcode)
+    if line is None:
+        raise DomainError("RETURN_NOT_FOUND", "此条码没有待退回的原出库记录。", 404)
+    return _serialize_return_source(line)
+
+
+def _receive_start(station, actor, payload, kind):
+    """根据缓存观测和目标位状态预留入站作业。"""
+    _require_ready(station)
+    storage = _lookup(station.slots.filter(kind=Slot.Kind.STORAGE), payload["slot_id"], "目标库位")
+    buffer = _lookup(station.slots.filter(kind=Slot.Kind.BUFFER), payload["buffer_id"], "交接位")
+    barcode = payload["barcode"]
+    reference = payload.get("reference", "")
+    for slot, location in ((buffer, "交接位"), (storage, "目标库位")):
+        if slot.reserved_by_id:
+            raise DomainError("SLOT_RESERVED", f"{location} {slot.code} 已被预留。")
+        if not slot.enabled or slot.unknown:
+            raise DomainError("SLOT_UNAVAILABLE", f"{location} {slot.code} 当前无法使用。")
+    if station.slots.filter(barcode=barcode).exclude(pk=buffer.pk).exists():
+        raise DomainError("BARCODE_EXISTS", "此条码物料已在站内，请核对交接位和现有位置。")
+    if buffer.barcode is None:
+        raise DomainError("BUFFER_EMPTY", "交接位无料，请核对缓存后重试。")
+    if buffer.barcode != barcode:
+        raise DomainError("BUFFER_BARCODE_MISMATCH", "交接位条码与扫码条码不一致。")
+    if storage.barcode is not None:
+        raise DomainError("SLOT_OCCUPIED", f"目标库位 {storage.code} 已被占用。")
+    source_line = _returnable_line(station, barcode)
+    if kind == Job.Kind.RETURN and (
+        source_line is None
+        or source_line.job.reference != reference
+        or str(payload.get("source_line_id", source_line.pk)) != str(source_line.pk)
+    ):
         raise DomainError("RETURN_NOT_FOUND", "此条码没有与来源匹配的待退回出库记录。")
-    if kind == Job.Kind.INBOUND and return_required:
+    if kind == Job.Kind.INBOUND and source_line:
         raise DomainError("RETURN_REQUIRED", "已出站物料须使用退回作业。")
     job = Job.objects.create(
         station=station,
@@ -360,25 +398,37 @@ def _receive_start(station, actor, payload, kind):
         reference=reference,
         deadline_at=timezone.now() + timedelta(minutes=10),
     )
-    JobLine.objects.create(job=job, barcode=barcode, slot=storage, buffer=buffer)
+    JobLine.objects.create(
+        job=job, barcode=barcode, slot=storage, buffer=buffer, source_line=source_line,
+    )
     _reserve(job, storage, buffer)
-    buffer.barcode = barcode
-    buffer.save(update_fields=["barcode"])
     _audit(station, f"{kind}.start", job.pk, actor)
     return {"job": _serialize_job(job)}
 
 
 def _receive_confirm(station, actor, payload, kind):
-    """将缓存位物料移入目标库位并完成入站。"""
-    _require_ready(station)
+    """确认已收到搬运回报的入站作业。"""
     job = _job(station, payload, kind)
+    if job.status == Job.Status.COMPLETED:
+        return {"job": _serialize_job(job)}
     _require_status(job, Job.Status.AWAITING_CONFIRMATION)
     line = job.lines.select_related("slot", "buffer").get()
-    _move(line.buffer, line.slot, line.barcode)
+    if (
+        line.slot.barcode != line.barcode
+        or line.slot.unknown
+        or line.slot.reserved_by_id != job.pk
+    ):
+        raise DomainError("PHYSICAL_MISMATCH", "目标库位与模拟搬运回报不一致，请核对位置。")
     _finish(job, Job.Status.COMPLETED)
     if kind == Job.Kind.RETURN:
         _emit(
-            station, job, Outbox.Kind.RETURN, {"barcode": line.barcode, "reference": job.reference}
+            station, job, Outbox.Kind.RETURN,
+            {
+                "barcode": line.barcode,
+                "reference": job.reference,
+                "source_job_id": str(line.source_line.job_id),
+                "source_line_id": str(line.source_line_id),
+            },
         )
     _audit(station, f"{kind}.confirm", job.pk, actor)
     return {"job": _serialize_job(job)}
@@ -467,6 +517,8 @@ def _cancel(station, actor, payload):
     """取消作业，保留已观察到的板料位置。"""
     job = _job(station, payload)
     _require_status(job, *ACTIVE)
+    if job.kind in (Job.Kind.INBOUND, Job.Kind.RETURN):
+        _require_status(job, Job.Status.PENDING)
     _finish(job, Job.Status.CANCELLED)
     _audit(station, "job.cancel", job.pk, actor)
     return {"job": _serialize_job(job)}
@@ -623,7 +675,9 @@ def _control(station, actor, payload):
         station.status = statuses[command]
         station.save(update_fields=["status"])
         if command == "stop":
-            for job in station.jobs.filter(status__in=ACTIVE).exclude(kind=Job.Kind.STOCKTAKE):
+            for job in station.jobs.filter(status__in=ACTIVE).exclude(kind=Job.Kind.STOCKTAKE).exclude(
+                kind__in=(Job.Kind.INBOUND, Job.Kind.RETURN), status=Job.Status.AWAITING_CONFIRMATION,
+            ):
                 _finish(job, Job.Status.CANCELLED)
                 _audit(station, "job.cancel", job.pk, actor)
     _audit(station, f"control.{command}", station.slug, actor)
@@ -697,7 +751,7 @@ def _simulator_configure(station, actor, payload):
     }
     if "online" in fields and station.online and not fields["online"]:
         _alarm(station, "STATION_OFFLINE", "模拟设备连接已断开。", severity="high")
-        for job in station.jobs.filter(status=Job.Status.AWAITING_CONFIRMATION):
+        for job in station.jobs.filter(kind=Job.Kind.OUTBOUND, status=Job.Status.AWAITING_CONFIRMATION):
             _mark_handoff_unknown(job)
             _finish(job, Job.Status.FAILED)
             _alarm(station, "HANDOFF_UNCERTAIN", "交接中设备断线，请盘点相关库位。", job, "high")
@@ -713,6 +767,22 @@ def _simulator_configure(station, actor, payload):
             "authorize": station.authorize,
         }
     }
+
+
+def _simulator_buffer(station, actor, payload):
+    """模拟独立的交接位放板或取板观测。"""
+    _require_ready(station)
+    buffer = _lookup(_slot_projection(station).filter(kind=Slot.Kind.BUFFER), payload["buffer_id"], "交接位")
+    _available(buffer)
+    barcode = payload["barcode"]
+    if barcode and buffer.barcode not in (None, barcode):
+        raise DomainError("SLOT_OCCUPIED", "交接位已有其他物料，请先模拟取走。")
+    if barcode and station.slots.filter(barcode=barcode).exclude(pk=buffer.pk).exists():
+        raise DomainError("BARCODE_EXISTS", "此条码物料已在站内。")
+    buffer.barcode = barcode
+    buffer.save(update_fields=["barcode"])
+    _audit(station, "simulator.buffer", {"code": buffer.code, "barcode": barcode}, actor)
+    return {"slot": _serialize_slot(buffer)}
 
 
 ACTIONS = {
@@ -731,6 +801,7 @@ ACTIONS = {
     "buffer.toggle": _buffer_toggle,
     "outbox.retry": _outbox_retry,
     "simulator.configure": _simulator_configure,
+    "simulator.buffer": _simulator_buffer,
 }
 
 
@@ -760,8 +831,8 @@ def _empty_buffers(station):
 
 
 def _advance_job(job):
-    """模拟设备就绪或将下一件出库物料搬至缓存位。"""
-    line = job.lines.filter(status=Job.Status.PENDING).select_related("slot").first()
+    """应用模拟搬运回报并进入人工确认。"""
+    line = job.lines.filter(status=Job.Status.PENDING).select_related("slot", "buffer").first()
     if line is None:
         return
     if job.kind == Job.Kind.OUTBOUND:
@@ -778,6 +849,18 @@ def _advance_job(job):
         line.slot.reserved_by = None
         line.slot.save(update_fields=["reserved_by"])
         line.buffer = buffer
+    elif job.kind in (Job.Kind.INBOUND, Job.Kind.RETURN):
+        if job.kind == Job.Kind.RETURN and not line.source_line_id:
+            raise DomainError("RETURN_NOT_FOUND", "退回作业缺少可核实的原出库记录，请重新创建。")
+        if any(
+            slot.reserved_by_id != job.pk or slot.unknown or not slot.enabled
+            for slot in (line.buffer, line.slot)
+        ):
+            raise DomainError("SLOT_UNAVAILABLE", "交接位或目标库位已变化，请核对后重试。")
+        _move(line.buffer, line.slot, line.barcode)
+        # 搬运回报已登记，人工确认不再受设备等待时限影响。
+        job.deadline_at = None
+        job.save(update_fields=["deadline_at"])
     line.status = Job.Status.AWAITING_CONFIRMATION
     line.save(update_fields=["status", "buffer"])
     _set_job(job, Job.Status.AWAITING_CONFIRMATION)
@@ -802,11 +885,10 @@ def _advance_delivery(event, now):
 
 def _mark_handoff_unknown(job):
     """保留已知条码，并将受中断影响的交接位置标记为未知。"""
-    lines = job.lines.filter(status=Job.Status.AWAITING_CONFIRMATION)
-    slot_ids = list(lines.values_list("buffer_id", flat=True))
     if job.kind != Job.Kind.OUTBOUND:
-        slot_ids.extend(lines.values_list("slot_id", flat=True))
-    job.station.slots.filter(pk__in=slot_ids).update(unknown=True)
+        return
+    lines = job.lines.filter(status=Job.Status.AWAITING_CONFIRMATION)
+    job.station.slots.filter(pk__in=lines.values("buffer_id")).update(unknown=True)
 
 
 @transaction.atomic

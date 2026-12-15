@@ -173,7 +173,10 @@ def test_concurrent_requests_cannot_reserve_same_storage_slot(django_user_model,
     station = Station.objects.create(slug="parallel", name="Parallel")
     storage = Slot.objects.create(station=station, code="A1", zone="A", cabinet="A", kind="storage")
     buffers = [
-        Slot.objects.create(station=station, code=f"B{index}", zone="B", cabinet="B", kind="buffer")
+        Slot.objects.create(
+            station=station, code=f"B{index}", zone="B", cabinet="B", kind="buffer",
+            barcode=f"B{index}",
+        )
         for index in (1, 2)
     ]
     user = django_user_model.objects.create_user(username="parallel-operator")
