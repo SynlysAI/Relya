@@ -169,6 +169,7 @@ ACTION_SPECS = {
     "slot.toggle": (SlotToggle, REVIEW),
     "buffer.toggle": (BufferToggle, REVIEW),
     "outbox.retry": (Retry, REVIEW),
+    "intents.sync": (ActionInput, OPERATION),
     "simulator.configure": (Simulator, MANAGE),
     "simulator.buffer": (SimulatedBuffer, MANAGE),
 }

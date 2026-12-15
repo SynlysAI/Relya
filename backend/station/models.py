@@ -9,7 +9,11 @@ from .topology import DEMO_DEVICE_ID
 
 
 class Station(models.Model):
-    """站点及本地模拟器状态。"""
+    """站点及本地模拟器状态。
+
+    ``plane_station_id`` 与 ``plane_location_id`` 对应 Plane 的站端绑定和站端库位，
+    为空表示尚未绑定，``plane-material.v1`` 事件与快照不会投递。
+    """
 
     slug = models.SlugField(unique=True)
     name = models.CharField(max_length=120)
@@ -18,6 +22,8 @@ class Station(models.Model):
     authorize = models.BooleanField(default=True)
     status = models.CharField(max_length=16, default="ready")
     light_on = models.BooleanField(default=False)
+    plane_station_id = models.CharField(max_length=128, blank=True)
+    plane_location_id = models.CharField(max_length=128, blank=True)
 
 
 class Membership(models.Model):
@@ -246,17 +252,54 @@ class Observation(models.Model):
 
 
 class Intent(models.Model):
-    """来自合成台账的只读出库意图。"""
+    """只读的出库意图：演示数据来自合成台账，正式环境来自 Plane 已发放领用单。
+
+    ``status`` 为 ``issued`` 时允许派发；Plane 侧撤销或完成后标为 ``revoked``，
+    阻断尚未派发的出库。
+    """
+
+    class Source(models.TextChoices):
+        SIMULATED = "simulated"
+        PLANE = "plane"
+
+    class Status(models.TextChoices):
+        ISSUED = "issued"
+        REVOKED = "revoked"
 
     station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="intents")
     reference = models.CharField(max_length=120)
     barcodes = models.JSONField(default=list)
+    source = models.CharField(max_length=12, choices=Source.choices, default=Source.SIMULATED)
+    external_id = models.CharField(max_length=128, blank=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.ISSUED)
+    synced_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         constraints: ClassVar = [
             models.UniqueConstraint(
                 fields=["station", "reference"], name="station_unique_intent_ref"
-            )
+            ),
+            models.UniqueConstraint(
+                fields=["station", "external_id"],
+                condition=~Q(external_id=""),
+                name="station_unique_intent_external",
+            ),
+        ]
+
+
+class MaterialBinding(models.Model):
+    """条码到 Plane 批次的绑定；未绑定的条码不猜测批次，事件保留待核对。"""
+
+    station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="bindings")
+    barcode = models.CharField(max_length=120)
+    lot_id = models.CharField(max_length=128)
+    unit = models.CharField(max_length=32, default="EA")
+    quantity = models.DecimalField(max_digits=12, decimal_places=6, default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints: ClassVar = [
+            models.UniqueConstraint(fields=["station", "barcode"], name="station_unique_binding")
         ]
 
 
@@ -339,6 +382,7 @@ class Outbox(models.Model):
         RETRY = "retry"
         DELIVERED = "delivered"
         DEAD_LETTER = "dead_letter"
+        LOCAL = "local"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="outbox")
@@ -356,10 +400,18 @@ class Outbox(models.Model):
 
 
 class DeliveryReceipt(models.Model):
-    """模拟接收端按源事件标识保存的持久确认。"""
+    """上游接收端按源事件标识保存的持久确认，区分模拟与正式回执。"""
+
+    class Mode(models.TextChoices):
+        SIMULATED = "simulated"
+        PLANE = "plane"
 
     event = models.OneToOneField(Outbox, primary_key=True, on_delete=models.CASCADE)
     received_at = models.DateTimeField()
+    mode = models.CharField(max_length=12, choices=Mode.choices, default=Mode.SIMULATED)
+    digest = models.CharField(max_length=64, blank=True)
+    replayed = models.BooleanField(default=False)
+    response = models.JSONField(default=dict, blank=True)
 
 
 class CountSchedule(models.Model):

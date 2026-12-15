@@ -252,13 +252,16 @@ function Outbound() {
   const [reference, setReference] = useState('');
   const [barcodes, setBarcodes] = useState('');
   const [feedback, setFeedback] = useState('');
+  const [intentFeedback, setIntentFeedback] = useState('');
   const jobs = state.jobs.filter((job) => job.kind === 'outbound');
+  const issued = state.intents.filter((intent) => intent.status === 'issued');
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const scanned = [...new Set(barcodes.split(/[\n\r,，]+/).map((value) => value.trim()).filter(Boolean))];
     if (!scanned.length || !reference.trim()) return;
     setFeedback('');
+    setIntentFeedback('');
     if (await act('outbound.start', { reference: reference.trim(), barcodes: scanned })) {
       setReference('');
       setBarcodes('');
@@ -273,14 +276,21 @@ function Outbound() {
             onChange={(event) => {
               const value = event.target.value;
               setReference(value);
-              const intent = state.intents.find((item) => item.reference === value);
+              const intent = issued.find((item) => item.reference === value);
               if (intent) setBarcodes(intent.barcodes.join('\n'));
             }} /></label>
-          <datalist id="outbound-intents">{state.intents.map((intent) => <option key={intent.reference} value={intent.reference} />)}</datalist>
+          <datalist id="outbound-intents">{issued.map((intent) => <option key={intent.reference} value={intent.reference} />)}</datalist>
           <label className="wide-field">物料条码<textarea name="barcodes" rows={3} value={barcodes}
             onChange={(event) => setBarcodes(event.target.value)} required placeholder="每行一个条码" /></label>
         <button type="submit" className="primary" disabled={busy}>开始出库</button>
       </form>
+    </Section>}
+    {state.intents.length > 0 && <Section title="领用意图" actions={operate && state.material_sink === 'plane' &&
+      <button type="button" className="compact" disabled={busy} onClick={() => void act<{ synced: number; revoked: number }>('intents.sync', {}, {
+        onSuccess: (result) => setIntentFeedback(`已同步 ${result.synced} 张领用单，撤销 ${result.revoked} 张。`),
+      })}>刷新领用单</button>}>
+      {intentFeedback && <div className="receipt-feedback"><Notice>{intentFeedback}</Notice></div>}
+      <DataTable name="领用意图" data={state.intents} columns={intentColumns} empty="暂无领用意图。" />
     </Section>}
     <Section title="出库任务">
       {feedback && <div className="receipt-feedback"><Notice>{feedback}</Notice></div>}
@@ -288,6 +298,14 @@ function Outbound() {
     </Section>
   </>;
 }
+
+const intentColumns: ColumnDef<StationState['intents'][number], unknown>[] = [
+  { header: '领用单', accessorKey: 'reference', cell: ({ row }) => <code>{row.original.reference}</code> },
+  { header: '来源', accessorKey: 'source', cell: ({ row }) => label(row.original.source) },
+  { header: '状态', accessorKey: 'status', cell: ({ row }) => <Status value={row.original.status} /> },
+  { header: '待出库条码', accessorKey: 'barcodes', cell: ({ row }) => row.original.barcodes.length
+    ? row.original.barcodes.map((barcode) => <code key={barcode}>{barcode}</code>) : <span className="muted">—</span> },
+];
 
 function OutboundJobs({ jobs, onTerminated }: { jobs: Job[]; onTerminated: (message: string) => void }) {
   const { state, operate, act, busy } = useWorkspace();

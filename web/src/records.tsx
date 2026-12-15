@@ -197,7 +197,13 @@ function EventsTab() {
       {row.original.job_id && <span className="muted" title={row.original.job_id}>作业 {row.original.job_id.slice(0, 8)}</span>}
     </div> },
     { header: '状态', accessorKey: 'status', cell: ({ row }) => <span className="cell-stack">
-      <Status value={row.original.status} /><span className="muted">{deliveryLabel(row.original.status)}</span>
+      <Status value={row.original.status} />
+      <span className="muted">
+        {row.original.status === 'local'
+          ? '盘点差异经快照与 Plane 盘点单处理'
+          : deliveryLabel(row.original.status)}
+        {row.original.receipt && row.original.status === 'delivered' && ` · ${label(row.original.receipt.mode)}回执${row.original.receipt.replayed ? '（重放）' : ''}`}
+      </span>
     </span> },
     { header: '尝试次数', accessorKey: 'attempts' },
     { header: '发生时间', accessorKey: 'occurred_at', cell: ({ row }) => time(row.original.occurred_at) },

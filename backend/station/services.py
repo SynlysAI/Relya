@@ -1,14 +1,19 @@
 from collections import Counter
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 
+from django.conf import settings
 from django.db import transaction
 from django.db.models import OuterRef, Q, Subquery
 from django.utils import timezone
 
+from . import material
 from .inputs import ACTION_SPECS
 from .models import (
     Alarm,
     Audit,
+    DeliveryReceipt,
+    Intent,
     Job,
     JobLine,
     Observation,
@@ -373,6 +378,16 @@ ALARM_GUIDANCE = {
     "DELIVERY_FAILED": "上游投递连续失败：核对同步服务后补传，补传只处理一次。",
     "SCOPE_BUSY": "盘点范围内有活动作业：等待作业完成后再盘点。",
     "DUPLICATE_BARCODE": "同一条码出现在多个位置：核对后重录，不要按空位清账。",
+    "reagent_lot_not_found": "条码尚未绑定 Plane 批次：在批次绑定中登记后补传，不要猜测批次。",
+    "reagent_event_conflict": "同一事件标识的载荷与 Plane 首次收到的不一致：核对事实后与 Plane 管理员确认，不要重复补传。",
+    "reagent_snapshot_conflict": "同一快照标识的载荷与 Plane 首次收到的不一致：核对盘点记录后与 Plane 管理员确认。",
+    "reagent_event_time_skew": "事件时间与接收时间偏差超过 5 分钟：核对站端时钟后补传。",
+    "reagent_station_unbound": "站点尚未绑定 Plane 站端或库位：由试剂管理员完成绑定后补传。",
+    "reagent_withdrawal_state": "来源领用单不是已发放状态：与库管员核对领用单后处理，不要重复提交。",
+    "reagent_stock_insufficient": "Plane 站端余额不足：核对交付与出库记录后与库管员确认。",
+    "plane_unavailable": "Plane 物料接口暂不可用：事实已保存在站端，恢复后按退避计划自动补传。",
+    "INTENT_LOT_UNMAPPED": "领用单含未绑定批次的行：登记批次绑定后再同步领用单，未绑定行保留待核对。",
+    "INTENT_REVOKED": "Plane 已撤销或完成该领用单：停止派发未完成物料，已取走的记录保留。",
 }
 
 
@@ -432,6 +447,18 @@ def _serialize_outbox(event):
         "job_id": str(event.job_id),
         "line_id": event.payload.get("line_id"),
         "barcode": event.payload.get("barcode"),
+        "receipt": _serialize_receipt(getattr(event, "deliveryreceipt", None)),
+    }
+
+
+def _serialize_receipt(receipt):
+    """返回上游回执的模式与重放标记，模拟与正式回执可辨。"""
+    if receipt is None or not receipt.pk:
+        return None
+    return {
+        "mode": receipt.mode,
+        "replayed": receipt.replayed,
+        "received_at": receipt.received_at.isoformat(),
     }
 
 
@@ -473,7 +500,15 @@ def station_state(station):
             barcode for barcode in intent.barcodes if (intent.reference, barcode) not in shipped
         ]
         if remaining:
-            intents.append({"reference": intent.reference, "barcodes": remaining})
+            intents.append(
+            {
+                "reference": intent.reference,
+                "barcodes": remaining,
+                "source": intent.source,
+                "external_id": intent.external_id,
+                "status": intent.status,
+            }
+        )
     history = station.jobs.order_by("-created_at").prefetch_related(
         "lines__slot",
         "lines__buffer",
@@ -516,13 +551,15 @@ def station_state(station):
             for row in station.audit.order_by("-created_at")[:100]
         ],
         "outbox": [
-            _serialize_outbox(event) for event in station.outbox.order_by("-occurred_at")[:100]
+            _serialize_outbox(event)
+            for event in station.outbox.select_related("deliveryreceipt").order_by("-occurred_at")[:100]
         ],
         "schedules": [
             _serialize_schedule(schedule) for schedule in station.schedules.order_by("scope", "pk")
         ],
         "intents": intents,
         "todos": [_serialize_todo(todo) for todo in todos],
+        "material_sink": material.current_sink().mode,
     }
 
 
@@ -926,6 +963,8 @@ def _outbound_start(station, actor, payload):
         status=Job.Status.COMPLETED,
     ).exists():
         raise DomainError("ALREADY_OUTBOUND", "该领用意图含已出站物料。")
+    if intent.status != Intent.Status.ISSUED:
+        raise DomainError("INTENT_REVOKED", "该领用单已撤销或完成，不能再出库。")
     slots = [
         station.slots.filter(kind=Slot.Kind.STORAGE, barcode=barcode).first()
         for barcode in barcodes
@@ -1458,6 +1497,11 @@ def _outbox_retry(station, actor, payload):
     return {"event": _serialize_outbox(event)}
 
 
+def _intents_sync(station, actor, payload):
+    """操作员手动同步 Plane 领用单。"""
+    return sync_intents(station, actor)
+
+
 def _simulator_configure(station, actor, payload):
     """修改模拟器连接和授权开关。"""
     fields = {
@@ -1524,6 +1568,7 @@ ACTIONS = {
     "slot.toggle": _slot_toggle,
     "buffer.toggle": _buffer_toggle,
     "outbox.retry": _outbox_retry,
+    "intents.sync": _intents_sync,
     "simulator.configure": _simulator_configure,
     "simulator.buffer": _simulator_buffer,
 }
@@ -1560,6 +1605,12 @@ def _dispatch(job):
     if line is None:
         return
     if job.kind == Job.Kind.OUTBOUND:
+        intent = job.station.intents.filter(reference=job.reference).first()
+        if intent is not None and intent.status != Intent.Status.ISSUED:
+            _finish(job, Job.Status.FAILED)
+            _alarm(job.station, "INTENT_REVOKED", "Plane 已撤销或完成该领用单，停止派发。", job)
+            _audit(job.station, "job.failed", job.pk)
+            return
         if not Simulator.allows_outbound(job.station):
             _finish(job, Job.Status.FAILED)
             _alarm(job.station, "AUTHORIZATION_DENIED", "模拟执行平台撤回了作业授权。", job)
@@ -1618,19 +1669,133 @@ def _complete(job):
 
 
 def _advance_delivery(event, now):
-    """模拟上游确认，失败时按退避计划补传。"""
+    """按 plane-material.v1 投递事实；盘点调整按试点规则只保留本地记录。
+
+    可重试的失败按退避计划补传并最终进入待补传；契约拒绝、未绑定批次和载荷冲突
+    直接进入待补传并告警，人工核对后补传。
+    """
     event.attempts += 1
-    received_at = Simulator.deliver(event, now)
-    if received_at is not None:
-        event.status = Outbox.Status.DELIVERED
-        event.delivered_at = received_at
-    elif event.attempts >= OUTBOX_LIMIT:
-        event.status = Outbox.Status.DEAD_LETTER
-        _alarm(event.station, "DELIVERY_FAILED", "模拟上游投递连续失败，等待人工重试。", event.job)
-    else:
-        event.status = Outbox.Status.RETRY
-        event.next_attempt_at = now + timedelta(seconds=2**event.attempts)
-    event.save(update_fields=["attempts", "status", "delivered_at", "next_attempt_at"])
+    if event.kind == Outbox.Kind.ADJUST:
+        event.status = Outbox.Status.LOCAL
+        event.save(update_fields=["attempts", "status"])
+        _audit(
+            event.station,
+            "outbox.local",
+            f"{event.pk} ADJUST 保留本地，盘点差异经快照与 Plane 盘点单处理",
+        )
+        return
+    sink = material.current_sink()
+    try:
+        simulated = sink.mode == "simulated"
+        payload = material.material_payload(
+            event, material.bindings_for(event.station, event, simulated=simulated), simulated
+        )
+        receipt = sink.deliver(event, payload)
+    except material.ContractError as error:
+        if error.retryable and event.attempts < OUTBOX_LIMIT:
+            event.status = Outbox.Status.RETRY
+            event.next_attempt_at = now + timedelta(seconds=2**event.attempts)
+        else:
+            event.status = Outbox.Status.DEAD_LETTER
+            code = error.code if not error.retryable else "DELIVERY_FAILED"
+            message = error.message if not error.retryable else "上游投递连续失败，等待人工补传。"
+            severity = "medium" if error.retryable else "high"
+            _alarm(event.station, code, message, event.job, severity)
+            _audit(event.station, "outbox.dead_letter", f"{event.pk} {event.kind} · {error.code}")
+        event.save(update_fields=["attempts", "status", "next_attempt_at"])
+        return
+    DeliveryReceipt.objects.update_or_create(
+        event=event,
+        defaults={
+            "received_at": receipt.received_at,
+            "mode": sink.mode,
+            "digest": material.digest(payload),
+            "replayed": receipt.replayed,
+            "response": receipt.response,
+        },
+    )
+    event.status = Outbox.Status.DELIVERED
+    event.delivered_at = receipt.received_at
+    event.save(update_fields=["attempts", "status", "delivered_at"])
+
+
+def sync_intents(station, actor=None):
+    """从 Plane 同步已发放领用单；撤销的意图阻断后续派发。"""
+    sink = material.current_sink()
+    if sink.mode != "plane":
+        return {"source": sink.mode, "synced": 0, "revoked": 0, "unmapped": []}
+    try:
+        results = sink.fetch_intents(station)
+    except material.ContractError as error:
+        raise DomainError(error.code, error.message, 502 if error.retryable else 409) from None
+    seen, synced, revoked, unmapped = set(), 0, 0, []
+    now = timezone.now()
+    bindings = list(station.bindings.all())
+    for item in results:
+        withdrawal = item.get("withdrawal_id")
+        if not withdrawal:
+            raise DomainError("reagent_invalid", "出库意图缺少 withdrawal_id。", 502)
+        seen.add(withdrawal)
+        existing = station.intents.filter(source=Intent.Source.PLANE, external_id=withdrawal).first()
+        if item.get("status") != "ISSUED":
+            if existing is not None and existing.status == Intent.Status.ISSUED:
+                existing.status = Intent.Status.REVOKED
+                existing.synced_at = now
+                existing.save(update_fields=["status", "synced_at"])
+                revoked += 1
+            continue
+        barcodes, pending_unmapped = [], []
+        for line in item.get("lines", []):
+            try:
+                needed = int(Decimal(str(line.get("quantity", 0))))
+            except (InvalidOperation, ValueError):
+                raise DomainError("reagent_invalid", "出库意图的数量不是合法数值。", 502) from None
+            bound = [binding.barcode for binding in bindings if binding.lot_id == line.get("lot_id")]
+            if len(bound) < needed:
+                pending_unmapped.append(line.get("lot_id"))
+                continue
+            barcodes.extend(bound[:needed])
+        unmapped.extend(pending_unmapped)
+        if pending_unmapped:
+            continue
+        if existing is None:
+            station.intents.create(
+                reference=withdrawal,
+                external_id=withdrawal,
+                source=Intent.Source.PLANE,
+                barcodes=barcodes,
+                synced_at=now,
+            )
+        else:
+            existing.barcodes = barcodes
+            existing.status = Intent.Status.ISSUED
+            existing.synced_at = now
+            existing.save(update_fields=["barcodes", "status", "synced_at"])
+        synced += 1
+    revoked += station.intents.filter(
+        source=Intent.Source.PLANE, status=Intent.Status.ISSUED
+    ).exclude(external_id__in=seen).update(status=Intent.Status.REVOKED, synced_at=now)
+    if unmapped:
+        _alarm(
+            station,
+            "INTENT_LOT_UNMAPPED",
+            f"领用单含未绑定或绑定不足的批次：{', '.join(sorted(set(unmapped)))}，保留待核对。",
+        )
+    _audit(station, "intents.sync", f"同步 {synced} 张，撤销 {revoked} 张", actor)
+    return {"source": "plane", "synced": synced, "revoked": revoked, "unmapped": sorted(set(unmapped))}
+
+
+def sync_all_intents():
+    """Beat 定时同步已绑定站点的领用单；模拟接收端无需同步。"""
+    if settings.RELYA_MATERIAL_SINK != "plane":
+        return
+    for station in Station.objects.exclude(plane_station_id=""):
+        try:
+            with transaction.atomic():
+                Station.objects.select_for_update().get(pk=station.pk)
+                sync_intents(station)
+        except DomainError as error:
+            _alarm(station, error.code, error.message)
 
 
 @transaction.atomic

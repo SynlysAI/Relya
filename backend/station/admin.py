@@ -2,14 +2,14 @@
 
 from django.contrib import admin
 
-from .models import Membership, PlaneIdentity, Slot, Station
+from .models import MaterialBinding, Membership, PlaneIdentity, Slot, Station
 
 
 @admin.register(Station)
 class StationAdmin(admin.ModelAdmin):
-    list_display = ("slug", "name", "online", "status")
+    list_display = ("slug", "name", "online", "status", "plane_station_id", "plane_location_id")
     readonly_fields = ("online", "sink_online", "authorize", "status", "light_on")
-    search_fields = ("slug", "name")
+    search_fields = ("slug", "name", "plane_station_id")
 
     def has_delete_permission(self, request, obj=None):
         return False
@@ -59,3 +59,12 @@ class SlotAdmin(admin.ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(MaterialBinding)
+class MaterialBindingAdmin(admin.ModelAdmin):
+    """条码到 Plane 批次的绑定；未绑定条码的事件保留待核对。"""
+
+    list_display = ("station", "barcode", "lot_id", "unit", "quantity", "created_at")
+    list_filter = ("station",)
+    search_fields = ("barcode", "lot_id")

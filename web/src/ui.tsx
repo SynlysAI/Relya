@@ -21,6 +21,7 @@ const labels: Record<string, string> = {
   pickup: '取板', review: '位置核对', done: '已处理', read_failed: '读取失败',
   apply: '按实盘调整', keep: '保留账面', picked: '已取走', interrupted: '已中断', observed: '已核对',
   move: '到达', event: '投递事件', alarm: '告警', todo: '待办', audit: '审计',
+  local: '本地记录', simulated: '模拟', plane: 'Plane', issued: '已发放', revoked: '已撤销',
   arrived: '已到达', recorded: '已记录', reviewed: '已复核',
 };
 

@@ -41,6 +41,27 @@ if RELYA_AUTH_MODE == "plane":
         raise ImproperlyConfigured("PLANE_AUTH_BASE_URL must be an HTTPS origin.")
     if not PLANE_DEPLOYMENT_ID or len(PLANE_DEPLOYMENT_ID) > 100:
         raise ImproperlyConfigured("PLANE_DEPLOYMENT_ID must have 1 to 100 characters.")
+# plane-material.v1 投递端：独立演示使用模拟接收端，正式环境使用站端集成凭据。
+RELYA_MATERIAL_SINK = os.environ.get("RELYA_MATERIAL_SINK", "simulated").strip()
+PLANE_MATERIAL_BASE_URL = os.environ.get("PLANE_MATERIAL_BASE_URL", "").strip().rstrip("/")
+PLANE_MATERIAL_WORKSPACE = os.environ.get("PLANE_MATERIAL_WORKSPACE", "").strip()
+PLANE_MATERIAL_TOKEN = os.environ.get("PLANE_MATERIAL_TOKEN", "").strip()
+if RELYA_MATERIAL_SINK not in {"simulated", "plane"}:
+    raise ImproperlyConfigured("RELYA_MATERIAL_SINK must be simulated or plane.")
+if RELYA_MATERIAL_SINK == "plane":
+    material_url = urlsplit(PLANE_MATERIAL_BASE_URL)
+    if (
+        material_url.scheme not in {"https"} | ({"http"} if DEBUG else set())
+        or not material_url.netloc
+        or material_url.path not in {"", "/"}
+        or material_url.query
+        or material_url.fragment
+    ):
+        raise ImproperlyConfigured("PLANE_MATERIAL_BASE_URL must be an HTTPS origin.")
+    if not PLANE_MATERIAL_WORKSPACE or len(PLANE_MATERIAL_WORKSPACE) > 128:
+        raise ImproperlyConfigured("PLANE_MATERIAL_WORKSPACE must have 1 to 128 characters.")
+    if not PLANE_MATERIAL_TOKEN or len(PLANE_MATERIAL_TOKEN) > 512:
+        raise ImproperlyConfigured("PLANE_MATERIAL_TOKEN must have 1 to 512 characters.")
 _secret = os.environ.get("DJANGO_SECRET_KEY")
 if not _secret and os.environ.get("DATABASE_URL"):
     raise ImproperlyConfigured("Set DJANGO_SECRET_KEY when configuring a database.")
@@ -124,5 +145,6 @@ SPECTACULAR_SETTINGS = {
 CELERY_BROKER_URL = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
 CELERY_TASK_IGNORE_RESULT = True
 CELERY_BEAT_SCHEDULE = {
-    "station-simulator-tick": {"task": "station.tick", "schedule": 2.0, "options": {"expires": 2}}
+    "station-simulator-tick": {"task": "station.tick", "schedule": 2.0, "options": {"expires": 2}},
+    "station-sync-intents": {"task": "station.sync_intents", "schedule": 30.0},
 }

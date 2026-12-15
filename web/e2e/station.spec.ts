@@ -476,7 +476,10 @@ test('M2 reviews stocktake differences row by row with read failure and reason',
   expect(done.slots.find((slot) => slot.code === 'J-01')).toMatchObject({ barcode: 'E2E-INV-B', status: 'occupied' });
   expect(done.slots.find((slot) => slot.code === 'J-02')).toMatchObject({ barcode: null, status: 'empty' });
   expect(done.slots.find((slot) => slot.code === 'J-03')).toMatchObject({ status: 'empty' });
-  expect(done.outbox.filter((event) => event.kind === 'ADJUST' && event.job_id === jobId)).toHaveLength(2);
+  // 试点规则：盘点差异经快照与 Plane 盘点单处理，ADJUST 只保留本地记录，不投递。
+  await expect.poll(async () => (await stationState(page)).outbox
+    .filter((event) => event.kind === 'ADJUST' && event.job_id === jobId)
+    .map((event) => event.status), { timeout: 12_000 }).toEqual(['local', 'local']);
   expect(done.outbox.filter((event) => event.kind === 'SNAPSHOT')).toHaveLength(0);
   await expect(page.getByText('选区盘点不生成全站快照')).toBeVisible();
   await expect(page.getByRole('button', { name: '提交复核' })).toHaveCount(0);
@@ -552,9 +555,21 @@ test('M2 records page keeps one todo per id, guides alarms and traces a barcode'
   await todos.getByRole('button', { name: '确认取走' }).click();
   await expect(todos.getByText('当前没有待处理事项。')).toBeVisible();
   await expect(page.getByRole('link', { name: '待办 0' })).toBeVisible();
+  await expect.poll(async () => {
+    const current = await stationState(page);
+    return current.outbox.find((event) => event.kind === 'OUT' && event.barcode === 'E2E-REC-1')?.status;
+  }, { timeout: 12_000 }).toBe('delivered');
   const after = await stationState(page);
   expect(after.todos.find((todo) => todo.id === todoId)).toMatchObject({ status: 'done', decision: 'picked' });
-  expect(after.outbox.filter((event) => event.kind === 'OUT' && event.barcode === 'E2E-REC-1')).toHaveLength(1);
+  const delivered = after.outbox.filter((event) => event.kind === 'OUT' && event.barcode === 'E2E-REC-1');
+  expect(delivered).toHaveLength(1);
+  expect(delivered[0].status).toBe('delivered');
+  // 演示站的回执来自模拟接收端，页面把它与 Plane 正式回执区分开。
+  expect(delivered[0].receipt).toMatchObject({ mode: 'simulated', replayed: false });
+  expect(after.material_sink).toBe('simulated');
+  await page.getByRole('button', { name: '同步事件', exact: true }).click();
+  await expect(page.getByRole('region', { name: '同步事件' }).getByText('模拟回执').first()).toBeVisible();
+  await page.getByRole('button', { name: /^待处理/ }).click();
   // 库位详情直接进入仍滞留在来源位的 E2E-TERM-2 的时间线。
   await page.getByRole('link', { name: '库位与库存' }).click();
   await page.getByRole('table', { name: 'DEMO-01 库位图' }).getByRole('button', { name: /^C-02 / }).click();

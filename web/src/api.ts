@@ -158,10 +158,21 @@ export interface StationState {
   jobs: Job[];
   alarms: Alarm[];
   audit: { id: string; action: string; detail: string; actor: string; created_at: string }[];
-  outbox: { id: string; kind: string; status: string; attempts: number; occurred_at: string; job_id: string; line_id: string | null; barcode: string | null }[];
+  outbox: {
+    id: string;
+    kind: string;
+    status: string;
+    attempts: number;
+    occurred_at: string;
+    job_id: string;
+    line_id: string | null;
+    barcode: string | null;
+    receipt: { mode: string; replayed: boolean; received_at: string } | null;
+  }[];
   schedules: { id: string; scope: string; interval_minutes: number; enabled: boolean; next_run_at: string }[];
-  intents: { reference: string; barcodes: string[] }[];
+  intents: { reference: string; barcodes: string[]; source: string; external_id: string; status: string }[];
   todos: Todo[];
+  material_sink: string;
   simulator?: { online: boolean; sink_online: boolean; authorize: boolean } | null;
 }
 
