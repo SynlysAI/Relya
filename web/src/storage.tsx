@@ -1,7 +1,7 @@
 import { Search, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from 'react';
-import { useSearchParams } from 'react-router';
-import type { Slot } from './api';
+import { Link, useSearchParams } from 'react-router';
+import { stationPage, type Slot } from './api';
 import { label, Notice, PageHeading, Section, Status, time, useWorkspace } from './ui';
 
 const marks: Record<Slot['status'], string> = {
@@ -311,6 +311,10 @@ function SlotDetail({ slot, close, headingRef }: {
       <dt>关联任务</dt><dd>{job && <>{label(job.kind)} {job.reference} </>}<code>{slot.reserved_by ?? '—'}</code></dd>
       <dt>最近盘点采集</dt><dd>{slot.observed_at ? time(slot.observed_at) : '暂无观测'}</dd>
     </dl>
+    {slot.barcode && <div className="slot-detail-actions slot-trace">
+      <Link to={`${stationPage(state.station.id)}/records?barcode=${encodeURIComponent(slot.barcode)}`}>查条码记录</Link>
+      <code>{slot.barcode}</code>
+    </div>}
     {review && <div className="slot-detail-actions">
       {result && <Notice>{result}</Notice>}
       {confirm === undefined ? <>

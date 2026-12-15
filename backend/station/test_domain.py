@@ -4,8 +4,8 @@ from uuid import uuid4
 from django.test import TestCase
 from django.utils import timezone
 
-from .models import DeliveryReceipt, Intent, Outbox, Slot, Station, Todo
-from .services import DomainError, perform, seed_demo, station_state, tick
+from .models import Alarm, DeliveryReceipt, Intent, Job, Outbox, Slot, Station, Todo
+from .services import DomainError, perform, records, seed_demo, station_state, tick, trace
 
 
 class StationDomainTests(TestCase):
@@ -575,6 +575,169 @@ class StationDomainTests(TestCase):
         tick()
         self.assertEqual(station_state(self.station)["slots"][0]["barcode"], "BOX-001")
         self.assertIsNone(self.station.slots.get(pk=self.buffer.pk).barcode)
+
+    def test_stocktake_review_todo_opens_once_and_closes_with_the_job(self):
+        self.inbound()
+        job = self.act("stocktake.start", scope="all")["job"]
+        self.assertFalse(self.station.todos.exists())
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(self.storage.pk), barcode=None)
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(self.buffer.pk), barcode=None)
+        self.act("stocktake.submit", job_id=job["id"])
+        tick()
+        todo = self.station.todos.get(kind="stocktake")
+        self.assertEqual((todo.status, todo.priority, todo.line_id), ("open", "medium", None))
+        self.assertIn("1 项差异", todo.message)
+        state = station_state(self.station)
+        listed = [row for row in state["todos"] if row["id"] == str(todo.pk)]
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["link"], {"label": "查看差异", "to": "stocktake"})
+        self.assertEqual(listed[0]["remaining"], 1)
+        self.assertEqual(listed[0]["actions"], [])
+        self.act("stocktake.review", job_id=job["id"], decisions=[
+            {"slot_id": str(self.storage.pk), "decision": "apply", "reason": "已核实"},
+        ])
+        todo.refresh_from_db()
+        self.assertEqual((todo.status, todo.decision, todo.resolved_by), ("done", "reviewed", "system"))
+
+    def test_cancelling_a_count_closes_its_review_todo(self):
+        self.inbound()
+        job = self.act("stocktake.start", scope="A")["job"]
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(self.storage.pk), barcode=None)
+        self.act("stocktake.submit", job_id=job["id"])
+        self.act("job.cancel", job_id=job["id"])
+        todo = self.station.todos.get(kind="stocktake")
+        self.assertEqual((todo.status, todo.decision), ("done", "cancelled"))
+
+    def test_open_todos_are_ordered_by_priority_then_age(self):
+        self.inbound()
+        count = self.act("stocktake.start", scope="A")["job"]
+        self.act("stocktake.observe", job_id=count["id"], slot_id=str(self.storage.pk), barcode=None)
+        self.act("stocktake.submit", job_id=count["id"])
+        Slot.objects.create(
+            station=self.station, code="A2", zone="A", cabinet="A", kind="storage", barcode="BOX-002"
+        )
+        Slot.objects.create(station=self.station, code="B2", zone="B", cabinet="B", kind="buffer")
+        self.dispatch("ORDER-01", "BOX-002")
+        terminated = self.station.jobs.get(kind="outbound")
+        self.act("outbound.terminate", job_id=str(terminated.pk))
+        self.act("stocktake.review", job_id=count["id"], decisions=[
+            {"slot_id": str(self.storage.pk), "decision": "keep", "reason": "账面无误"},
+        ])
+        # 盘点复核待办（中）最先创建并已关闭；位置核对（高）其次，取板（中）最后；高优先级排在前面。
+        picked = self.dispatch("ORDER-02", "BOX-001")
+        tick()
+        tick()
+        kinds = [todo["kind"] for todo in station_state(self.station)["todos"] if todo["status"] == "open"]
+        self.assertEqual(kinds, ["review", "pickup"])
+        pickup = self.station.todos.get(kind="pickup")
+        self.assertEqual(picked["id"], str(pickup.job_id))
+        row = next(t for t in station_state(self.station)["todos"] if t["id"] == str(pickup.pk))
+        self.assertEqual([action["name"] for action in row["actions"]], ["outbound.confirm", "outbound.terminate"])
+        self.assertEqual(row["actions"][0]["args"], {"job_id": picked["id"], "line_id": picked["lines"][0]["id"]})
+        self.assertEqual(row["actions"][0]["roles"], ["operator", "reviewer", "admin"])
+        self.assertEqual(row["link"], {"label": "查看交接", "to": "outbound"})
+
+    def test_alarm_projection_exposes_guidance_job_and_server_decisions(self):
+        self.inbound()
+        job = self.dispatch("ORDER-01", "BOX-001")
+        tick()
+        tick()
+        self.act("simulator.configure", online=False)
+        alarm = next(row for row in station_state(self.station)["alarms"] if row["code"] == "HANDOFF_UNCERTAIN")
+        self.assertEqual(alarm["job_id"], job["id"])
+        self.assertTrue(alarm["guidance"])
+        self.assertEqual(
+            [(action["name"], action["args"]["decision"]) for action in alarm["actions"]],
+            [("alarm.resolve", "acknowledge"), ("alarm.resolve", "terminate")],
+        )
+        self.assertEqual(alarm["actions"][0]["roles"], ["operator", "reviewer", "admin"])
+        unknown = Alarm.objects.create(
+            station=self.station, code="VENDOR_42", message="厂商原始码", severity="critical"
+        )
+        row = next(a for a in station_state(self.station)["alarms"] if a["id"] == str(unknown.pk))
+        self.assertIn("未登记", row["guidance"])
+        self.act("alarm.resolve", alarm_id=alarm["id"], decision="acknowledge")
+        row = next(a for a in station_state(self.station)["alarms"] if a["id"] == alarm["id"])
+        self.assertEqual(row["actions"], [])
+        self.assertEqual(row["status"], "acknowledged")
+
+    def test_trace_assembles_barcode_lifecycle_in_time_order(self):
+        self.inbound("BOX-001")
+        job = self.dispatch("ORDER-01", "BOX-001")
+        tick()
+        tick()
+        self.act("outbound.confirm", job_id=job["id"], line_id=job["lines"][0]["id"])
+        self.act("simulator.buffer", buffer_id=self.buffer.pk, barcode="BOX-001")
+        other = Slot.objects.create(station=self.station, code="A3", zone="A", cabinet="A", kind="storage")
+        self.act("return.start", barcode="BOX-001", reference="ORDER-01", slot_id=str(other.pk),
+                 buffer_id=str(self.buffer.pk), source_line_id=job["lines"][0]["id"])
+        tick()
+        tick()
+        self.act("return.confirm", job_id=str(self.station.jobs.get(kind="return").pk))
+        Alarm.objects.create(
+            station=self.station, code="TEST-LINKED", message="关联出库作业", job=Job.objects.get(pk=job["id"])
+        )
+        count = self.act("stocktake.start", scope="A")["job"]
+        self.act("stocktake.observe", job_id=count["id"], slot_id=str(self.storage.pk), barcode=None)
+        self.act("stocktake.observe", job_id=count["id"], slot_id=str(other.pk), barcode=None)
+        self.act("stocktake.submit", job_id=count["id"])
+        self.act("stocktake.review", job_id=count["id"], decisions=[
+            {"slot_id": str(other.pk), "decision": "apply", "reason": "核实为空"},
+        ])
+        result = trace(self.station, "BOX-001")
+        self.assertIsNone(result["current"])
+        kinds = [row["kind"] for row in result["records"]]
+        self.assertIn("inbound", kinds)
+        self.assertIn("move", kinds)
+        self.assertIn("outbound", kinds)
+        self.assertIn("return", kinds)
+        self.assertIn("stocktake", kinds)
+        self.assertIn("event", kinds)
+        self.assertIn("todo", kinds)
+        self.assertIn("alarm", kinds)
+        self.assertIn("audit", kinds)
+        self.assertEqual(kinds.count("alarm"), 1)
+        self.assertEqual(kinds.count("todo"), 2)
+        times = [row["at"] for row in result["records"]]
+        self.assertEqual(times, sorted(times))
+        outbound = next(row for row in result["records"] if row["kind"] == "outbound")
+        self.assertEqual((outbound["reference"], outbound["status"]), ("ORDER-01", "completed"))
+        events = [row for row in result["records"] if row["kind"] == "event"]
+        self.assertEqual(
+            sorted(row["detail"] for row in events),
+            ["ADJUST 事实 · BOX-001→空位", "OUT 事实", "RETURN 事实"],
+        )
+        self.assertEqual(len([row for row in events if row["detail"] == "OUT 事实"]), 1)
+        with self.assertRaises(DomainError) as missing:
+            trace(self.station, "NOPE-001")
+        self.assertEqual(missing.exception.code, "TRACE_NOT_FOUND")
+        with self.assertRaises(DomainError) as blank:
+            trace(self.station, "  ")
+        self.assertEqual(blank.exception.code, "INVALID_BARCODE")
+
+    def test_records_filters_and_paginates_alarm_audit_and_job_history(self):
+        self.inbound()
+        self.act("control", command="pause")
+        self.act("control", command="resume")
+        Alarm.objects.create(station=self.station, code="LOW-1", message="低级别", severity="low")
+        Alarm.objects.create(station=self.station, code="HIGH-1", message="高级别", severity="high")
+        alarms = records(self.station, {"kind": "alarms", "severity": "high"})
+        self.assertEqual([row["code"] for row in alarms["items"]], ["HIGH-1"])
+        self.assertEqual((alarms["total"], alarms["page"], alarms["page_size"]), (1, 1, 25))
+        paged = records(self.station, {"kind": "alarms", "page_size": 1, "page": 2})
+        self.assertEqual((paged["total"], len(paged["items"])), (2, 1))
+        audit = records(self.station, {"kind": "audit", "action": "control.resume", "actor": "system"})
+        self.assertEqual([row["action"] for row in audit["items"]], ["control.resume"])
+        jobs = records(self.station, {"kind": "jobs", "reference": "ORDER-01"})
+        self.assertEqual(jobs["total"], 0)
+        jobs = records(self.station, {"kind": "jobs", "barcode": "BOX-001"})
+        self.assertEqual([row["kind"] for row in jobs["items"]], ["inbound"])
+        since = (timezone.now() + timedelta(days=1)).isoformat()
+        self.assertEqual(records(self.station, {"kind": "alarms", "since": since})["total"], 0)
+        for params in ({"page": 0}, {"page_size": 101}, {"kind": "slots"}, {"since": "not-a-date"}):
+            with self.assertRaises(DomainError) as invalid:
+                records(self.station, params)
+            self.assertEqual(invalid.exception.code, "INVALID_RECORDS_QUERY")
 
     def test_demo_topology_has_expected_capacity_and_seed_is_repeatable(self):
         station = seed_demo()

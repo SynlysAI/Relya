@@ -1,6 +1,7 @@
 """Regression tests for the session and input boundary."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from threading import Barrier
 from uuid import uuid4
 
@@ -9,7 +10,7 @@ from django.db import connection, connections
 from django.test import Client
 from django.utils import timezone
 
-from station.models import Audit, Job, Membership, Slot, Station
+from station.models import Alarm, Audit, Job, Membership, Slot, Station
 
 
 @pytest.mark.django_db
@@ -214,6 +215,50 @@ def test_handoff_termination_and_difference_review_are_role_scoped_and_replayed(
     membership.role = "viewer"
     membership.save(update_fields=["role"])
     assert client.post(f"{base}outbound.terminate", terminate, **options).status_code == 403
+
+
+@pytest.mark.django_db
+def test_records_and_trace_are_scoped_to_accessible_stations(django_user_model):
+    """Members read filtered history and barcode timelines; other stations stay hidden."""
+    station = Station.objects.create(slug="one", name="Station One")
+    Station.objects.create(slug="two", name="Station Two")
+    slot = station.slots.create(code="A1", zone="A", cabinet="A", kind="storage", barcode="MAT-1")
+    job = Job.objects.create(station=station, kind="inbound", status="completed")
+    job.lines.create(barcode="MAT-1", slot=slot, status="completed", arrived_at=timezone.now())
+    Alarm.objects.create(station=station, code="STATION_OFFLINE", message="离线", severity="high")
+    low = Alarm.objects.create(station=station, code="LOW-1", message="低级别", severity="low")
+    Alarm.objects.filter(pk=low.pk).update(created_at=timezone.now() - timedelta(minutes=5))
+    user = django_user_model.objects.create_user(username="viewer")
+    Membership.objects.create(station=station, user=user, role="viewer")
+    client = Client()
+    client.force_login(user)
+    assert client.get("/api/v1/stations/two/records").status_code == 404
+    assert client.get("/api/v1/stations/two/trace?barcode=MAT-1").status_code == 404
+
+    high = client.get("/api/v1/stations/one/records?kind=alarms&severity=high").json()
+    assert (high["total"], [row["code"] for row in high["items"]]) == (1, ["STATION_OFFLINE"])
+    assert high["items"][0]["actions"][0]["args"] == {
+        "alarm_id": high["items"][0]["id"], "decision": "acknowledge",
+    }
+    paged = client.get("/api/v1/stations/one/records?kind=alarms&page_size=1&page=2").json()
+    assert (paged["total"], [row["code"] for row in paged["items"]]) == (2, ["LOW-1"])
+    jobs = client.get("/api/v1/stations/one/records?kind=jobs&barcode=MAT-1").json()
+    assert [row["kind"] for row in jobs["items"]] == ["inbound"]
+    assert jobs["items"][0]["lines"][0]["arrived_at"]
+    assert client.get("/api/v1/stations/one/records?kind=alarms&page=0").status_code == 400
+    assert client.get("/api/v1/stations/one/records?kind=slots").status_code == 400
+    assert client.get("/api/v1/stations/one/records?kind=alarms&since=yesterday").status_code == 400
+
+    timeline = client.get("/api/v1/stations/one/trace?barcode=MAT-1").json()
+    assert timeline["current"]["code"] == "A1"
+    assert [row["kind"] for row in timeline["records"]] == ["inbound", "move"]
+    missing = client.get("/api/v1/stations/one/trace?barcode=MAT-9")
+    assert (missing.status_code, missing.json()["code"]) == (404, "TRACE_NOT_FOUND")
+    assert client.get("/api/v1/stations/one/trace").status_code == 400
+    assert client.get("/api/v1/stations/one/trace?barcode=").status_code == 400
+    Membership.objects.filter(station=station, user=user).delete()
+    assert client.get("/api/v1/stations/one/records").status_code == 404
+    assert client.get("/api/v1/stations/one/trace?barcode=MAT-1").status_code == 404
 
 
 @pytest.mark.django_db(transaction=True)

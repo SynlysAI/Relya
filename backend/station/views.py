@@ -248,6 +248,50 @@ class ReturnSource(StationView):
             return Response({"code": error.code, "message": error.message}, status=error.status)
 
 
+RECORD_PARAMETERS = [
+    OpenApiParameter("kind", str, required=False, enum=list(services.RECORD_KINDS)),
+    OpenApiParameter("page", int, required=False),
+    OpenApiParameter("page_size", int, required=False),
+    OpenApiParameter("since", str, required=False, description="ISO 时间，起点"),
+    OpenApiParameter("until", str, required=False, description="ISO 时间，终点"),
+    OpenApiParameter("severity", str, required=False),
+    OpenApiParameter("status", str, required=False),
+    OpenApiParameter("action", str, required=False),
+    OpenApiParameter("actor", str, required=False),
+    OpenApiParameter("job_kind", str, required=False),
+    OpenApiParameter("reference", str, required=False),
+    OpenApiParameter("barcode", str, required=False),
+]
+
+
+class StationRecords(StationView):
+    @extend_schema(parameters=RECORD_PARAMETERS, responses=OpenApiTypes.OBJECT)
+    def get(self, request, slug):
+        """Page through alarms, audit entries or job history with filters."""
+        station = get_object_or_404(station_queryset(request.user), slug=slug)
+        try:
+            return Response(services.records(station, request.query_params.dict()))
+        except services.DomainError as error:
+            return Response({"code": error.code, "message": error.message}, status=error.status)
+
+
+class StationTrace(StationView):
+    @extend_schema(
+        parameters=[ScannedBarcode],
+        responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT},
+    )
+    def get(self, request, slug):
+        """Assemble the station timeline for one material barcode."""
+        station = get_object_or_404(station_queryset(request.user), slug=slug)
+        form = ScannedBarcode(data=request.query_params)
+        if not form.is_valid():
+            return Response({"code": "invalid_input", "message": "请输入要追溯的条码"}, status=400)
+        try:
+            return Response(services.trace(station, form.validated_data["barcode"]))
+        except services.DomainError as error:
+            return Response({"code": error.code, "message": error.message}, status=error.status)
+
+
 class StationAction(StationView):
     @extend_schema(
         parameters=[

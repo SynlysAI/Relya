@@ -261,22 +261,29 @@ class Intent(models.Model):
 
 
 class Todo(models.Model):
-    """按作业行去重的人工待办，关闭时记录决策与操作者。"""
+    """按作业行或作业去重的人工待办，关闭时记录决策与操作者。"""
 
     class Kind(models.TextChoices):
         PICKUP = "pickup"
         REVIEW = "review"
+        STOCKTAKE = "stocktake"
 
     class Status(models.TextChoices):
         OPEN = "open"
         DONE = "done"
 
+    class Priority(models.TextChoices):
+        LOW = "low"
+        MEDIUM = "medium"
+        HIGH = "high"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="todos")
     job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name="todos")
-    line = models.ForeignKey(JobLine, on_delete=models.PROTECT, related_name="todos")
+    line = models.ForeignKey(JobLine, null=True, blank=True, on_delete=models.PROTECT, related_name="todos")
     kind = models.CharField(max_length=12, choices=Kind.choices)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.OPEN)
+    priority = models.CharField(max_length=12, choices=Priority.choices, default=Priority.MEDIUM)
     message = models.CharField(max_length=240)
     decision = models.CharField(max_length=24, blank=True)
     resolved_by = models.CharField(max_length=150, blank=True)
@@ -285,7 +292,12 @@ class Todo(models.Model):
 
     class Meta:
         constraints: ClassVar = [
-            models.UniqueConstraint(fields=["line", "kind"], name="station_unique_line_todo")
+            models.UniqueConstraint(fields=["line", "kind"], name="station_unique_line_todo"),
+            models.UniqueConstraint(
+                fields=["job", "kind"],
+                condition=Q(line__isnull=True),
+                name="station_unique_job_todo",
+            ),
         ]
 
 

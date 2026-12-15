@@ -3,12 +3,13 @@ import {
   LogOut, Menu, PanelLeftClose, PanelLeftOpen, RefreshCw, Settings, X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Link, NavLink, Navigate, Outlet, Route, Routes, useLocation, useNavigate, useParams } from 'react-router';
+import { Link, NavLink, Navigate, Outlet, Route, Routes, useLocation, useNavigate, useOutletContext, useParams } from 'react-router';
 import {
   api, errorMessage, idempotencyKey, isSessionExpired, request, RequestError, stationPath,
   type ActionFeedback, type Session, type Station, type StationState,
 } from './api';
-import { Dashboard, Records } from './inventory';
+import { Dashboard } from './inventory';
+import { Records } from './records';
 import { Storage } from './storage';
 import { Stocktake, Transfer } from './workflows';
 import { label, Loading, Notice, Status, WorkspaceContext } from './ui';
@@ -147,6 +148,7 @@ function Shell({ stations, session, signOut }: { stations?: Station[]; session: 
   const activePath = active && `/stations/${encodeURIComponent(active.id)}`;
   const [menuOpen, setMenuOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [pending, setPending] = useState(0);
   const [error, setError] = useState('');
 
   async function logout() {
@@ -200,13 +202,14 @@ function Shell({ stations, session, signOut }: { stations?: Station[]; session: 
           </>}
         </div>
         <div className="account">
+          {activePath && <Link className="pending-link" to={`${activePath}/records`} aria-label={`待办 ${pending}`}>待办 {pending}</Link>}
           <span className="account-name">{session.display_name || session.username}</span>
           <button type="button" className="icon-button" onClick={() => void logout()} aria-label="退出登录" title="退出登录"><LogOut size={17} /></button>
         </div>
       </header>
       <main className="content" id="main">
         {error && <Notice error>{error}</Notice>}
-        <Outlet />
+        <Outlet context={{ setPending }} />
       </main>
     </div>
   </div>;
@@ -221,10 +224,12 @@ function StationBoundary({ stations, sessionEnded }: { stations: Station[]; sess
 }
 
 function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () => void }) {
+  const { setPending } = useOutletContext<{ setPending: (count: number) => void }>();
   const [state, setState] = useState<StationState>();
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState(false);
+  const openTodos = state?.todos.filter((todo) => todo.status === 'open').length ?? 0;
   const inFlight = useRef(false);
   const retryKeys = useRef(new Map<string, string>());
   const generation = useRef(0);
@@ -248,6 +253,10 @@ function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () =
       }
     }
   }, [path]);
+
+  useEffect(() => {
+    setPending(openTodos);
+  }, [openTodos, setPending]);
 
   useEffect(() => {
     active.current = true;

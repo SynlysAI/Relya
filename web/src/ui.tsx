@@ -20,7 +20,16 @@ const labels: Record<string, string> = {
   missing: '缺失', extra: '多出', mismatch: '不一致', all: '全站',
   pickup: '取板', review: '位置核对', done: '已处理', read_failed: '读取失败',
   apply: '按实盘调整', keep: '保留账面', picked: '已取走', interrupted: '已中断', observed: '已核对',
+  move: '到达', event: '投递事件', alarm: '告警', todo: '待办', audit: '审计',
+  arrived: '已到达', recorded: '已记录', reviewed: '已复核',
 };
+
+const todoKindLabels: Record<string, string> = { pickup: '取板', review: '位置核对', stocktake: '盘点复核' };
+
+/** 待办类型与作业类型同名时按待办语义显示。 */
+export function todoLabel(kind: string): string {
+  return todoKindLabels[kind] ?? label(kind);
+}
 
 /** 将业务状态显示为中文，保留后端新增状态。 */
 export function label(value: string): string {

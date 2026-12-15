@@ -1,10 +1,11 @@
 from collections import Counter
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from django.db import transaction
-from django.db.models import OuterRef, Subquery
+from django.db.models import OuterRef, Q, Subquery
 from django.utils import timezone
 
+from .inputs import ACTION_SPECS
 from .models import (
     Alarm,
     Audit,
@@ -124,17 +125,43 @@ def _move(source, destination, barcode):
     destination.save(update_fields=["barcode"])
 
 
+TODO_PRIORITY = {
+    Todo.Kind.PICKUP: Todo.Priority.MEDIUM,
+    Todo.Kind.REVIEW: Todo.Priority.HIGH,
+    Todo.Kind.STOCKTAKE: Todo.Priority.MEDIUM,
+}
+TODO_LINKS = {
+    Todo.Kind.PICKUP: {"label": "查看交接", "to": "outbound"},
+    Todo.Kind.REVIEW: {"label": "去盘点", "to": "stocktake"},
+    Todo.Kind.STOCKTAKE: {"label": "查看差异", "to": "stocktake"},
+}
+
+
 def _open_todo(station, job, line, kind, message):
-    """按作业行去重创建人工待办，重复回报不产生第二条。"""
+    """按作业行或作业去重创建人工待办，重复回报不产生第二条。"""
     todo, _ = Todo.objects.get_or_create(
-        station=station, job=job, line=line, kind=kind, defaults={"message": message[:240]}
+        station=station,
+        job=job,
+        line=line,
+        kind=kind,
+        defaults={"message": message[:240], "priority": TODO_PRIORITY[kind]},
     )
     return todo
 
 
 def _close_todo(line, kind, decision, actor):
-    """关闭待办并记录决策与操作者，重复关闭保持首次结果。"""
+    """关闭作业行待办并记录决策与操作者，重复关闭保持首次结果。"""
     Todo.objects.filter(line=line, kind=kind, status=Todo.Status.OPEN).update(
+        status=Todo.Status.DONE,
+        decision=decision,
+        resolved_by=_actor_name(actor),
+        resolved_at=timezone.now(),
+    )
+
+
+def _close_job_todo(job, kind, decision, actor):
+    """关闭作业级待办，重复关闭保持首次结果。"""
+    Todo.objects.filter(job=job, line__isnull=True, kind=kind, status=Todo.Status.OPEN).update(
         status=Todo.Status.DONE,
         decision=decision,
         resolved_by=_actor_name(actor),
@@ -168,16 +195,49 @@ def _resolve_position_todos(station, actor):
             todo.save(update_fields=["status", "decision", "resolved_by", "resolved_at"])
 
 
+def _todo_actions(todo):
+    """返回服务端支持的待办决策及权限，前端只呈现不推断。"""
+    if todo.status != Todo.Status.OPEN:
+        return []
+    if todo.kind == Todo.Kind.PICKUP:
+        return [
+            {
+                "name": "outbound.confirm",
+                "label": "确认取走",
+                "args": {"job_id": str(todo.job_id), "line_id": str(todo.line_id)},
+                "roles": list(ACTION_SPECS["outbound.confirm"][1]),
+            },
+            {
+                "name": "outbound.terminate",
+                "label": "终止交接",
+                "args": {"job_id": str(todo.job_id)},
+                "roles": list(ACTION_SPECS["outbound.terminate"][1]),
+            },
+        ]
+    return []
+
+
 def _serialize_todo(todo):
-    """返回待办及其关闭决策。"""
+    """返回待办、服务端决策及其关闭结果。"""
+    remaining = None
+    if todo.kind == Todo.Kind.STOCKTAKE:
+        remaining = sum(
+            1 for row in todo.job.observations.all() if _is_difference(row) and not row.decision
+        )
     return {
         "id": str(todo.pk),
         "kind": todo.kind,
         "status": todo.status,
+        "priority": todo.priority,
         "message": todo.message,
         "job_id": str(todo.job_id),
-        "line_id": str(todo.line_id),
-        "barcode": todo.line.barcode,
+        "line_id": str(todo.line_id) if todo.line_id else None,
+        "barcode": todo.line.barcode if todo.line_id else None,
+        "reference": todo.job.reference,
+        "scope": todo.job.scope,
+        "remaining": remaining,
+        "link": TODO_LINKS.get(todo.kind),
+        "actions": _todo_actions(todo),
         "decision": todo.decision,
         "resolved_by": todo.resolved_by,
         "resolved_at": todo.resolved_at.isoformat() if todo.resolved_at else None,
@@ -305,14 +365,58 @@ def _difference_kind(row):
     return "mismatch"
 
 
+ALARM_GUIDANCE = {
+    "STATION_OFFLINE": "设备连接已断开：停止新派发，核对在途任务与交接位后再恢复。",
+    "HANDOFF_UNCERTAIN": "物料位置不明：按待办盘点来源位与交接位，核实后再续作或终止。",
+    "JOB_TIMEOUT": "作业超时：检查实际库位与设备状态，必要时终止交接并盘点。",
+    "AUTHORIZATION_DENIED": "执行平台拒绝出库：核对领用授权，不要重复提交。",
+    "DELIVERY_FAILED": "上游投递连续失败：核对同步服务后补传，补传只处理一次。",
+    "SCOPE_BUSY": "盘点范围内有活动作业：等待作业完成后再盘点。",
+    "DUPLICATE_BARCODE": "同一条码出现在多个位置：核对后重录，不要按空位清账。",
+}
+
+
+def _alarm_guidance(code):
+    """按原始码给出处置指引，未登记的码独立提示。"""
+    if code in ALARM_GUIDANCE:
+        return ALARM_GUIDANCE[code]
+    if code.startswith(("SLOT_", "BUFFER_", "PHYSICAL_", "RETURN_")):
+        return "库位或作业状态已变化：核对实际占用与作业记录后重试。"
+    return "未登记的原始码：请核对设备文档，记录诊断并反馈。"
+
+
+def _alarm_actions(alarm):
+    """返回报警当前可用的人工决策及权限。"""
+    if alarm.status != "open":
+        return []
+    roles = list(ACTION_SPECS["alarm.resolve"][1])
+    return [
+        {
+            "name": "alarm.resolve",
+            "label": "确认告警",
+            "args": {"alarm_id": str(alarm.pk), "decision": "acknowledge"},
+            "roles": roles,
+        },
+        {
+            "name": "alarm.resolve",
+            "label": "终止告警",
+            "args": {"alarm_id": str(alarm.pk), "decision": "terminate"},
+            "roles": roles,
+        },
+    ]
+
+
 def _serialize_alarm(alarm):
-    """返回报警状态及处置结果。"""
+    """返回报警状态、处置指引、关联作业及服务端决策。"""
     return {
         "id": str(alarm.pk),
         "code": alarm.code,
         "message": alarm.message,
         "severity": alarm.severity,
         "status": alarm.status,
+        "guidance": _alarm_guidance(alarm.code),
+        "job_id": str(alarm.job_id) if alarm.job_id else None,
+        "actions": _alarm_actions(alarm),
         "created_at": alarm.created_at.isoformat(),
     }
 
@@ -378,13 +482,13 @@ def station_state(station):
     )
     jobs = list(history.filter(status__in=ACTIVE))
     jobs.extend(history.exclude(status__in=ACTIVE)[:100])
-    todos = list(
-        station.todos.select_related("line")
-        .filter(status=Todo.Status.OPEN)
-        .order_by("created_at", "pk")
+    weight = {Todo.Priority.HIGH: 0, Todo.Priority.MEDIUM: 1, Todo.Priority.LOW: 2}
+    todos = sorted(
+        station.todos.select_related("line", "job").filter(status=Todo.Status.OPEN),
+        key=lambda todo: (weight.get(todo.priority, 1), todo.created_at, todo.pk),
     )
     todos.extend(
-        station.todos.select_related("line")
+        station.todos.select_related("line", "job")
         .filter(status=Todo.Status.DONE)
         .order_by("-resolved_at", "pk")[:50]
     )
@@ -398,7 +502,8 @@ def station_state(station):
         "slots": [_serialize_slot(slot) for slot in _slot_projection(station)],
         "jobs": [_serialize_job(job) for job in jobs],
         "alarms": [
-            _serialize_alarm(alarm) for alarm in station.alarms.order_by("-created_at")[:100]
+            _serialize_alarm(alarm)
+            for alarm in station.alarms.select_related("job").order_by("-created_at")[:100]
         ],
         "audit": [
             {
@@ -419,6 +524,263 @@ def station_state(station):
         "intents": intents,
         "todos": [_serialize_todo(todo) for todo in todos],
     }
+
+
+def _scope_name(scope):
+    """盘点范围的展示名称。"""
+    return "全站" if scope == "all" else f"{scope} 区"
+
+
+RECORD_KINDS = ("alarms", "audit", "jobs")
+
+
+def _query_int(value, name, low, high):
+    """解析分页参数，越界或非整数按无效查询处理。"""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = None
+    if number is None or not low <= number <= high:
+        raise DomainError("INVALID_RECORDS_QUERY", f"{name} 取值无效。", 400)
+    return number
+
+
+def _query_datetime(value, name):
+    """解析 ISO 时间窗，空值表示不限制。"""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise DomainError("INVALID_RECORDS_QUERY", f"{name} 不是有效时间。", 400) from None
+    if timezone.is_naive(parsed):
+        parsed = timezone.make_aware(parsed)
+    return parsed
+
+
+def _time_window(query, params, field):
+    """按时间窗过滤查询集。"""
+    since, until = _query_datetime(params.get("since"), "since"), _query_datetime(params.get("until"), "until")
+    if since:
+        query = query.filter(**{f"{field}__gte": since})
+    if until:
+        query = query.filter(**{f"{field}__lte": until})
+    return query
+
+
+def records(station, params):
+    """按类别分页返回告警、审计和作业历史，供记录页筛选。"""
+    kind = params.get("kind", "alarms")
+    if kind not in RECORD_KINDS:
+        raise DomainError("INVALID_RECORDS_QUERY", "未知的记录类别。", 400)
+    page = _query_int(params.get("page", 1), "page", 1, 1_000_000)
+    page_size = _query_int(params.get("page_size", 25), "page_size", 1, 100)
+    offset = (page - 1) * page_size
+    if kind == "alarms":
+        query = station.alarms.select_related("job").order_by("-created_at", "-pk")
+        if params.get("severity"):
+            query = query.filter(severity=params["severity"])
+        if params.get("status"):
+            query = query.filter(status=params["status"])
+        query = _time_window(query, params, "created_at")
+        items = [_serialize_alarm(alarm) for alarm in query[offset : offset + page_size]]
+    elif kind == "audit":
+        query = station.audit.order_by("-created_at", "-pk")
+        if params.get("action"):
+            query = query.filter(action=params["action"])
+        if params.get("actor"):
+            query = query.filter(actor=params["actor"])
+        query = _time_window(query, params, "created_at")
+        items = [
+            {
+                "id": str(row.pk),
+                "action": row.action,
+                "detail": row.detail,
+                "actor": row.actor,
+                "created_at": row.created_at.isoformat(),
+            }
+            for row in query[offset : offset + page_size]
+        ]
+    else:
+        query = station.jobs.order_by("-created_at", "-pk").prefetch_related(
+            "lines__slot",
+            "lines__buffer",
+            "lines__source_line__job",
+            "lines__source_line__slot",
+        )
+        if params.get("job_kind"):
+            query = query.filter(kind=params["job_kind"])
+        if params.get("reference"):
+            query = query.filter(reference=params["reference"])
+        if params.get("barcode"):
+            query = query.filter(lines__barcode=params["barcode"]).distinct()
+        if params.get("status"):
+            query = query.filter(status=params["status"])
+        query = _time_window(query, params, "created_at")
+        items = [_serialize_job(job) for job in query[offset : offset + page_size]]
+    return {"kind": kind, "items": items, "total": query.count(), "page": page, "page_size": page_size}
+
+
+def trace(station, barcode):
+    """按条码组装时间线：作业、移动、盘点变化、投递事件、告警、待办和审计。"""
+    barcode = (barcode or "").strip()
+    if not barcode or len(barcode) > 120:
+        raise DomainError("INVALID_BARCODE", "请输入要追溯的物料条码。", 400)
+    lines = list(
+        JobLine.objects.filter(job__station=station, barcode=barcode)
+        .select_related("job", "slot", "buffer")
+        .order_by("job__created_at", "position")
+    )
+    observations = list(
+        Observation.objects.filter(job__station=station)
+        .filter(Q(expected=barcode) | Q(observed=barcode))
+        .select_related("job", "slot")
+        .order_by("job__created_at", "slot__code")
+    )
+    jobs = {line.job_id: line.job for line in lines}
+    for row in observations:
+        jobs.setdefault(row.job_id, row.job)
+    if not lines and not observations:
+        raise DomainError("TRACE_NOT_FOUND", "站内没有该条码的记录。", 404)
+    timeline = []
+    for line in lines:
+        job = line.job
+        timeline.append(
+            {
+                "at": job.created_at.isoformat(),
+                "kind": job.kind,
+                "job_id": str(job.pk),
+                "line_id": str(line.pk),
+                "reference": job.reference,
+                "slot": line.slot.code,
+                "buffer": line.buffer.code if line.buffer_id else None,
+                "status": line.status,
+                "detail": f"{JOB_KIND_NAMES[job.kind]}作业 · 来源 {line.slot.code}"
+                + (f" → 交接 {line.buffer.code}" if line.buffer_id else ""),
+            }
+        )
+        if line.arrived_at:
+            # 出库到达交接位，入库和退回到达目标位。
+            destination = line.buffer if job.kind == Job.Kind.OUTBOUND else line.slot
+            timeline.append(
+                {
+                    "at": line.arrived_at.isoformat(),
+                    "kind": "move",
+                    "job_id": str(job.pk),
+                    "line_id": str(line.pk),
+                    "reference": job.reference,
+                    "slot": line.slot.code,
+                    "buffer": line.buffer.code if line.buffer_id else None,
+                    "status": "arrived",
+                    "detail": f"设备回报到达 {destination.code}",
+                }
+            )
+    for row in observations:
+        timeline.append(
+            {
+                "at": (row.observed_at or row.job.created_at).isoformat(),
+                "kind": "stocktake",
+                "job_id": str(row.job_id),
+                "line_id": None,
+                "reference": None,
+                "slot": row.slot.code,
+                "buffer": None,
+                "status": row.job.status,
+                "detail": "盘点 {}：账面 {} · 实盘 {}{}".format(
+                    _scope_name(row.job.scope),
+                    row.expected or "空位",
+                    "读取失败" if row.read_failed else row.observed or "空位",
+                    f" · {_decision_name(row.decision)}" if row.decision else "",
+                ),
+            }
+        )
+    for event in Outbox.objects.filter(station=station, job_id__in=jobs).order_by("occurred_at"):
+        changes = [
+            change
+            for change in event.payload.get("changes", [])
+            if barcode in (change.get("before"), change.get("after"))
+        ]
+        if event.payload.get("barcode") == barcode or changes:
+            detail = " · ".join(
+                f"{change.get('before') or '空位'}→{change.get('after') or '空位'}" for change in changes
+            )
+            timeline.append(
+                {
+                    "at": event.occurred_at.isoformat(),
+                    "kind": "event",
+                    "job_id": str(event.job_id),
+                    "line_id": event.payload.get("line_id"),
+                    "reference": None,
+                    "slot": None,
+                    "buffer": None,
+                    "status": event.status,
+                    "detail": f"{event.kind} 事实{f' · {detail}' if detail else ''}",
+                }
+            )
+    counted = {row.job_id for row in observations}
+    for alarm in Alarm.objects.filter(station=station).filter(
+        Q(job_id__in=jobs) | Q(message__icontains=barcode)
+    ).order_by("created_at"):
+        timeline.append(
+            {
+                "at": alarm.created_at.isoformat(),
+                "kind": "alarm",
+                "job_id": str(alarm.job_id) if alarm.job_id else None,
+                "line_id": None,
+                "reference": None,
+                "slot": None,
+                "buffer": None,
+                "status": alarm.status,
+                "detail": f"{alarm.code} · {alarm.message}",
+            }
+        )
+    for todo in Todo.objects.filter(station=station).filter(
+        Q(line__in=lines) | Q(job_id__in=counted, kind=Todo.Kind.STOCKTAKE)
+    ).order_by("created_at"):
+        timeline.append(
+            {
+                "at": (todo.resolved_at or todo.created_at).isoformat(),
+                "kind": "todo",
+                "job_id": str(todo.job_id),
+                "line_id": str(todo.line_id) if todo.line_id else None,
+                "reference": None,
+                "slot": None,
+                "buffer": None,
+                "status": todo.status,
+                "detail": f"{TODO_KIND_NAMES.get(todo.kind, todo.kind)} · {todo.message}"
+                + (f" · {todo.decision}" if todo.decision else ""),
+            }
+        )
+    for row in Audit.objects.filter(station=station, detail__icontains=barcode).order_by("created_at"):
+        timeline.append(
+            {
+                "at": row.created_at.isoformat(),
+                "kind": "audit",
+                "job_id": None,
+                "line_id": None,
+                "reference": None,
+                "slot": None,
+                "buffer": None,
+                "status": "recorded",
+                "detail": f"{row.action} · {row.actor} · {row.detail}",
+            }
+        )
+    timeline.sort(key=lambda item: item["at"])
+    current = _slot_projection(station).filter(barcode=barcode).first()
+    return {
+        "barcode": barcode,
+        "current": _serialize_slot(current) if current else None,
+        "records": timeline,
+    }
+
+
+def _decision_name(decision):
+    """复核决策的展示名称。"""
+    return {"apply": "按实盘调整", "keep": "保留账面"}.get(decision, decision)
+
+
+TODO_KIND_NAMES = {Todo.Kind.PICKUP: "取板", Todo.Kind.REVIEW: "位置核对", Todo.Kind.STOCKTAKE: "盘点复核"}
+JOB_KIND_NAMES = {Job.Kind.INBOUND: "入库", Job.Kind.OUTBOUND: "出库", Job.Kind.RETURN: "退回", Job.Kind.STOCKTAKE: "盘点"}
 
 
 def _emit(station, job, kind, payload, occurred_at=None):
@@ -643,6 +1005,8 @@ def _cancel(station, actor, payload):
             "INVALID_STATE", "已有物料在途或待取板，请使用终止交接并核对位置。"
         )
     _finish(job, Job.Status.CANCELLED)
+    if job.kind == Job.Kind.STOCKTAKE:
+        _close_job_todo(job, Todo.Kind.STOCKTAKE, "cancelled", actor)
     _audit(station, "job.cancel", job.pk, actor)
     return {"job": _serialize_job(job)}
 
@@ -784,6 +1148,13 @@ def _stocktake_submit(station, actor, payload):
     if any(count > 1 for count in counts.values()) or outside.exists():
         raise DomainError("DUPLICATE_BARCODE", "同一条码出现在多个站内库位。请核对并重录。")
     _set_job(job, Job.Status.AWAITING_REVIEW)
+    _open_todo(
+        station,
+        job,
+        None,
+        Todo.Kind.STOCKTAKE,
+        f"盘点复核 · {_scope_name(job.scope)} · {len(_serialize_job(job)['differences'])} 项差异",
+    )
     _audit(station, "stocktake.submit", job.pk, actor)
     return {"job": _serialize_job(job)}
 
@@ -932,6 +1303,7 @@ def _finalize_stocktake(job, actor):
                 occurred_at=max(row.observed_at for row in observations if row.observed_at),
             )
     _finish(job, Job.Status.COMPLETED)
+    _close_job_todo(job, Todo.Kind.STOCKTAKE, "reviewed", actor)
     _resolve_position_todos(job.station, actor)
     _audit(job.station, "stocktake.complete", job.pk, actor)
 

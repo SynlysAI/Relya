@@ -487,3 +487,78 @@ test('M2 reviews stocktake differences row by row with read failure and reason',
   expect(reviews[0]).toContain('多出物料已核实');
   expect(reviews.join(' ')).toContain('实盘为空');
 });
+
+test('M2 records page keeps one todo per id, guides alarms and traces a barcode', async ({ page }) => {
+  await signIn(page);
+  // 前面的用例留下了停用的交接位和滞留板料，先恢复一个空闲交接位。
+  const before = await stationState(page);
+  const disabled = before.slots.filter((slot) => slot.kind === 'buffer' && !slot.enabled);
+  if (disabled.length) {
+    expect((await action(page, 'buffer.toggle', {
+      slot_ids: disabled.map((slot) => slot.id), enabled: true, reason: '记录验收恢复',
+    })).ok()).toBeTruthy();
+  }
+  for (const buffer of before.slots.filter((slot) => slot.kind === 'buffer' && slot.barcode && slot.barcode !== 'M1-BUFFER-FIXTURE')) {
+    expect((await action(page, 'simulator.buffer', { buffer_id: buffer.id, barcode: null })).ok()).toBeTruthy();
+  }
+  expect((await action(page, 'outbound.start', { reference: 'OUT-E2E-REC', barcodes: ['E2E-REC-1'] })).ok()).toBeTruthy();
+  await expect.poll(async () => (await stationState(page)).todos.filter((todo) => todo.status === 'open' && todo.kind === 'pickup').length,
+    { timeout: 15_000 }).toBe(1);
+  const todoId = (await stationState(page)).todos.find((todo) => todo.status === 'open')!.id;
+
+  await page.getByRole('link', { name: '告警与记录' }).click();
+  const todos = page.getByRole('region', { name: '待处理事项' });
+  await expect(todos.getByText('取板 E2E-REC-1')).toHaveCount(1);
+  await expect(todos.getByRole('link', { name: '查看交接' })).toBeVisible();
+  await expect(page.getByRole('link', { name: '待办 1' })).toBeVisible();
+  await todos.getByRole('link', { name: '查看交接' }).click();
+  await expect(page).toHaveURL(/^http:\/\/[^/]+\/stations\/demo\/outbound$/);
+  await expect(page.getByRole('heading', { name: '出库', exact: true })).toBeVisible();
+  await page.getByRole('link', { name: '告警与记录' }).click();
+  await page.reload();
+  await expect(todos.getByText('取板 E2E-REC-1')).toHaveCount(1);
+  await page.getByRole('link', { name: '站端总览' }).click();
+  await page.getByRole('link', { name: '告警与记录' }).click();
+  await expect(todos.getByText('取板 E2E-REC-1')).toHaveCount(1);
+  expect((await stationState(page)).todos.filter((todo) => todo.id === todoId)).toHaveLength(1);
+
+  await page.getByRole('button', { name: '活动告警', exact: true }).click();
+  const alarms = page.getByRole('region', { name: '活动告警' });
+  await expect(alarms.getByText('STATION_OFFLINE')).toBeVisible();
+  await expect(alarms.getByText('停止新派发，核对在途任务与交接位后再恢复。')).toBeVisible();
+  await page.getByLabel('级别').selectOption('low');
+  await expect(alarms.getByText('没有符合条件的告警。')).toBeVisible();
+  await page.getByLabel('级别').selectOption('');
+  await alarms.getByRole('button', { name: '确认告警' }).click();
+  await expect(alarms.getByText('暂无告警。')).toBeVisible();
+  await page.getByRole('button', { name: '历史告警', exact: true }).click();
+  const history = page.getByRole('region', { name: '历史告警' });
+  await expect(history.getByText('STATION_OFFLINE')).toBeVisible();
+  await expect(history.getByText('已确认')).toBeVisible();
+
+  await page.getByRole('button', { name: '条码追溯', exact: true }).click();
+  await page.getByLabel('物料条码').fill('E2E-REC-1');
+  await page.getByRole('button', { name: '追溯', exact: true }).click();
+  const timeline = page.getByRole('region', { name: '条码时间线' });
+  await expect(timeline.getByText('出库', { exact: true })).toBeVisible();
+  await expect(timeline.getByText('到达', { exact: true })).toBeVisible();
+  await expect(timeline.getByText('待取板')).toBeVisible();
+  await expect(page.getByText(/当前 BUFFER-/)).toBeVisible();
+  await page.getByLabel('物料条码').fill('E2E-UNKNOWN-9');
+  await page.getByRole('button', { name: '追溯', exact: true }).click();
+  await expect(page.getByText('站内没有该条码的记录。')).toBeVisible();
+
+  await page.getByRole('button', { name: /^待处理/ }).click();
+  await todos.getByRole('button', { name: '确认取走' }).click();
+  await expect(todos.getByText('当前没有待处理事项。')).toBeVisible();
+  await expect(page.getByRole('link', { name: '待办 0' })).toBeVisible();
+  const after = await stationState(page);
+  expect(after.todos.find((todo) => todo.id === todoId)).toMatchObject({ status: 'done', decision: 'picked' });
+  expect(after.outbox.filter((event) => event.kind === 'OUT' && event.barcode === 'E2E-REC-1')).toHaveLength(1);
+  // 库位详情直接进入仍滞留在来源位的 E2E-TERM-2 的时间线。
+  await page.getByRole('link', { name: '库位与库存' }).click();
+  await page.getByRole('table', { name: 'DEMO-01 库位图' }).getByRole('button', { name: /^C-02 / }).click();
+  await page.getByRole('complementary', { name: '库位详情' }).getByRole('link', { name: '查条码记录' }).click();
+  await expect(page.getByLabel('物料条码')).toHaveValue('E2E-TERM-2');
+  await expect(page.getByRole('region', { name: '条码时间线' }).getByText('已终止')).toBeVisible();
+});

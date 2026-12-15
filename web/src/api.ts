@@ -1,5 +1,13 @@
 export type Role = 'viewer' | 'operator' | 'reviewer' | 'admin';
 
+/** 服务端给出的可用决策及其所需站点角色，前端只呈现不推断。 */
+export interface ServerAction {
+  name: string;
+  label: string;
+  args: Record<string, unknown>;
+  roles: Role[];
+}
+
 export interface Session {
   authenticated: boolean;
   login_mode?: 'plane';
@@ -90,22 +98,66 @@ export interface Todo {
   id: string;
   kind: string;
   status: string;
+  priority: string;
   message: string;
   job_id: string;
-  line_id: string;
+  line_id: string | null;
   barcode: string | null;
+  reference: string;
+  scope: string | null;
+  remaining: number | null;
+  link: { label: string; to: string } | null;
+  actions: ServerAction[];
   decision: string;
   resolved_by: string;
   resolved_at: string | null;
   created_at: string;
 }
 
+export interface Alarm {
+  id: string;
+  code: string;
+  message: string;
+  severity: string;
+  status: string;
+  guidance: string;
+  job_id: string | null;
+  actions: ServerAction[];
+  created_at: string;
+}
+
+export interface RecordPage<T> {
+  kind: string;
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface TraceRecord {
+  at: string;
+  kind: string;
+  job_id: string | null;
+  line_id: string | null;
+  reference: string | null;
+  slot: string | null;
+  buffer: string | null;
+  status: string;
+  detail: string;
+}
+
+export interface Trace {
+  barcode: string;
+  current: Slot | null;
+  records: TraceRecord[];
+}
+
 export interface StationState {
   station: Station;
   slots: Slot[];
   jobs: Job[];
-  alarms: { id: string; code: string; message: string; severity: string; status: string; created_at: string }[];
-  audit: { id: string; action: string; detail: unknown; actor: string; created_at: string }[];
+  alarms: Alarm[];
+  audit: { id: string; action: string; detail: string; actor: string; created_at: string }[];
   outbox: { id: string; kind: string; status: string; attempts: number; occurred_at: string; job_id: string; line_id: string | null; barcode: string | null }[];
   schedules: { id: string; scope: string; interval_minutes: number; enabled: boolean; next_run_at: string }[];
   intents: { reference: string; barcodes: string[] }[];
@@ -175,9 +227,43 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
 
 export const api = '/api/v1';
 
+export type RecordsParams = {
+  kind: 'alarms' | 'audit' | 'jobs';
+  page?: number;
+  page_size?: number;
+  since?: string;
+  until?: string;
+  severity?: string;
+  status?: string;
+  action?: string;
+  actor?: string;
+  job_kind?: string;
+  reference?: string;
+  barcode?: string;
+};
+
+/** 分页读取告警、审计或作业历史，参数为空时不下发。 */
+export function fetchRecords(stationId: string, params: RecordsParams): Promise<RecordPage<unknown>> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== '') query.set(key, String(value));
+  }
+  return request(`${stationPath(stationId)}/records?${query}`);
+}
+
+/** 按条码读取站内时间线。 */
+export function fetchTrace(stationId: string, barcode: string): Promise<Trace> {
+  return request<Trace>(`${stationPath(stationId)}/trace?${new URLSearchParams({ barcode })}`);
+}
+
 /** 根据站点标识生成 API 路径。 */
 export function stationPath(id: string): string {
   return `${api}/stations/${encodeURIComponent(id)}`;
+}
+
+/** 工作台页面路径，与 API 路径区分。 */
+export function stationPage(id: string): string {
+  return `/stations/${encodeURIComponent(id)}`;
 }
 
 export interface ActionFeedback<T> {

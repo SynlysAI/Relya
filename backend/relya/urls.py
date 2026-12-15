@@ -19,6 +19,12 @@ urlpatterns = [
         name="return-source",
     ),
     path(
+        "api/v1/stations/<slug:slug>/records",
+        views.StationRecords.as_view(),
+        name="station-records",
+    ),
+    path("api/v1/stations/<slug:slug>/trace", views.StationTrace.as_view(), name="station-trace"),
+    path(
         "api/v1/stations/<slug:slug>/actions/<str:action>",
         views.StationAction.as_view(),
         name="station-action",
