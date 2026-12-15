@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from django.db import connection, connections
 from django.test import Client
+from django.utils import timezone
 
 from station.models import Audit, Job, Membership, Slot, Station
 
@@ -162,6 +163,57 @@ def test_buffer_batch_only_changes_local_buffers(django_user_model):
     assert client.post(url, payload, **options).json() == data
     assert Slot.objects.filter(enabled=False).get().pk == local.pk
     assert Audit.objects.filter(station=station, action="slot.toggle").count() == 1
+
+
+@pytest.mark.django_db
+def test_handoff_termination_and_difference_review_are_role_scoped_and_replayed(django_user_model):
+    """Operators terminate handoffs, reviewers decide differences, replays return the first result."""
+    station = Station.objects.create(slug="one", name="Station One")
+    storage = station.slots.create(code="A1", zone="A", cabinet="A", kind="storage")
+    buffer = station.slots.create(code="B1", zone="B", cabinet="B", kind="buffer", barcode="MAT-1")
+    outbound = Job.objects.create(station=station, kind="outbound", status="awaiting_confirmation")
+    outbound.lines.create(
+        barcode="MAT-1", slot=storage, buffer=buffer, status="awaiting_confirmation",
+        arrived_at=timezone.now(),
+    )
+    count = Job.objects.create(station=station, kind="stocktake", status="awaiting_review", scope="all")
+    count.observations.create(
+        slot=storage, expected=None, observed="MAT-2", recorded=True, observed_at=timezone.now()
+    )
+    user = django_user_model.objects.create_user(username="member")
+    membership = Membership.objects.create(station=station, user=user, role="operator")
+    client = Client()
+    client.force_login(user)
+    base = "/api/v1/stations/one/actions/"
+    terminate = {"job_id": str(outbound.pk), "reason": "领用取消"}
+    review = {"job_id": str(count.pk), "decisions": [{"slot_id": str(storage.pk), "decision": "keep"}]}
+    key = str(uuid4())
+    options = {"content_type": "application/json", "HTTP_IDEMPOTENCY_KEY": key}
+    first = client.post(f"{base}outbound.terminate", terminate, **options)
+    assert first.status_code == 200
+    assert first.json()["job"]["lines"][0]["status"] == "cancelled"
+    assert client.post(f"{base}outbound.terminate", terminate, **options).json() == first.json()
+    assert client.post(f"{base}stocktake.review", review, **options).status_code == 403
+    assert Job.objects.get(pk=count.pk).status == "awaiting_review"
+    membership.role = "reviewer"
+    membership.save(update_fields=["role"])
+    assert (
+        client.post(
+            f"{base}stocktake.review",
+            {"job_id": str(count.pk), "decisions": [{"slot_id": str(storage.pk), "choice": "keep"}]},
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY=str(uuid4()),
+        ).status_code
+        == 400
+    )
+    decided = client.post(f"{base}stocktake.review", review, content_type="application/json",
+                          HTTP_IDEMPOTENCY_KEY=str(uuid4()))
+    assert decided.status_code == 200
+    assert decided.json()["job"]["differences"][0]["decision"] == "keep"
+    assert storage.barcode is None and not storage.unknown
+    membership.role = "viewer"
+    membership.save(update_fields=["role"])
+    assert client.post(f"{base}outbound.terminate", terminate, **options).status_code == 403
 
 
 @pytest.mark.django_db(transaction=True)

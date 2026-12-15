@@ -42,6 +42,7 @@ def test_legacy_waiting_return_preserves_source_and_finishes_after_device_report
         assert Slot.objects.get(pk=buffer.pk).barcode == "LEGACY"
         assert Slot.objects.get(pk=storage.pk).barcode is None
         tick()
+        tick()
         assert Slot.objects.get(pk=buffer.pk).barcode is None
         assert Slot.objects.get(pk=storage.pk).barcode == "LEGACY"
         assert not Outbox.objects.exists()

@@ -53,13 +53,42 @@ class ConfirmOutbound(JobAction):
     line_id = serializers.UUIDField()
 
 
+class TerminateOutbound(JobAction):
+    reason = serializers.CharField(required=False, max_length=120, allow_blank=True)
+
+
+class ReviewDecision(serializers.Serializer):
+    slot_id = serializers.UUIDField()
+    decision = serializers.ChoiceField(choices=("apply", "keep"))
+    reason = serializers.CharField(required=False, max_length=120, allow_blank=True)
+
+    def to_internal_value(self, data):
+        if isinstance(data, dict):
+            unknown = set(data) - set(self.fields)
+            if unknown:
+                raise serializers.ValidationError({name: ["未知字段"] for name in sorted(unknown)})
+        return super().to_internal_value(data)
+
+
+class ReviewStocktake(JobAction):
+    decisions = serializers.ListField(
+        child=ReviewDecision(), min_length=1, max_length=500
+    )
+
+
 class Stocktake(ActionInput):
     scope = serializers.CharField(max_length=80)
 
 
 class Observe(JobAction):
     slot_id = serializers.UUIDField()
-    barcode = serializers.CharField(max_length=120, allow_null=True)
+    barcode = serializers.CharField(required=False, max_length=120, allow_null=True)
+    read_failed = serializers.BooleanField(default=False)
+
+    def validate(self, attrs):
+        if not attrs.get("read_failed") and "barcode" not in attrs:
+            raise serializers.ValidationError({"barcode": "请填写观测条码或选择读取失败"})
+        return attrs
 
 
 class Schedule(Stocktake):
@@ -126,11 +155,13 @@ ACTION_SPECS = {
     "return.confirm": (JobAction, OPERATION),
     "outbound.start": (Outbound, OPERATION),
     "outbound.confirm": (ConfirmOutbound, OPERATION),
+    "outbound.terminate": (TerminateOutbound, OPERATION),
     "job.cancel": (JobAction, OPERATION),
     "stocktake.start": (Stocktake, OPERATION),
     "stocktake.observe": (Observe, OPERATION),
     "stocktake.submit": (JobAction, OPERATION),
     "stocktake.approve": (JobAction, REVIEW),
+    "stocktake.review": (ReviewStocktake, REVIEW),
     "schedule.create": (Schedule, REVIEW),
     "schedule.disable": (DisableSchedule, REVIEW),
     "alarm.resolve": (AlarmDecision, OPERATION),

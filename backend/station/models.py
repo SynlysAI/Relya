@@ -186,7 +186,12 @@ class Slot(models.Model):
 
 
 class JobLine(models.Model):
-    """单件条码的作业目标、缓存和处理状态。"""
+    """单件条码的作业目标、缓存和处理状态。
+
+    出库行依次经历待搬运、搬运中（在途）、待取板和已取走。终止或中断的行保留
+    ``slot``（来源位）与 ``buffer``（交接位），``arrived_at`` 为空表示设备尚未
+    回报到达，最后已知位置仍是来源位。
+    """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name="lines")
@@ -200,6 +205,7 @@ class JobLine(models.Model):
         "self", null=True, blank=True, on_delete=models.RESTRICT, related_name="return_lines"
     )
     position = models.PositiveIntegerField(default=0)
+    arrived_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ("position",)
@@ -214,14 +220,24 @@ class JobLine(models.Model):
 
 
 class Observation(models.Model):
-    """盘点采集时的预期占用和独立的观察结果。"""
+    """盘点采集时的预期占用和独立的观察结果。
+
+    ``recorded`` 为真表示该库位已有明确结果：``observed`` 为空是空位观测，
+    ``read_failed`` 为真是设备读取失败。差异行由复核员逐行决定 ``apply``（按实盘
+    调整）或 ``keep``（保留账面），并记录原因与复核人。
+    """
 
     job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name="observations")
     slot = models.ForeignKey(Slot, on_delete=models.PROTECT)
     expected = models.CharField(max_length=120, null=True, blank=True)
     observed = models.CharField(max_length=120, null=True, blank=True)
     recorded = models.BooleanField(default=False)
+    read_failed = models.BooleanField(default=False)
     observed_at = models.DateTimeField(null=True, blank=True)
+    decision = models.CharField(max_length=12, blank=True)
+    reason = models.CharField(max_length=120, blank=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.CharField(max_length=150, blank=True)
 
     class Meta:
         constraints: ClassVar = [
@@ -241,6 +257,35 @@ class Intent(models.Model):
             models.UniqueConstraint(
                 fields=["station", "reference"], name="station_unique_intent_ref"
             )
+        ]
+
+
+class Todo(models.Model):
+    """按作业行去重的人工待办，关闭时记录决策与操作者。"""
+
+    class Kind(models.TextChoices):
+        PICKUP = "pickup"
+        REVIEW = "review"
+
+    class Status(models.TextChoices):
+        OPEN = "open"
+        DONE = "done"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="todos")
+    job = models.ForeignKey(Job, on_delete=models.CASCADE, related_name="todos")
+    line = models.ForeignKey(JobLine, on_delete=models.PROTECT, related_name="todos")
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.OPEN)
+    message = models.CharField(max_length=240)
+    decision = models.CharField(max_length=24, blank=True)
+    resolved_by = models.CharField(max_length=150, blank=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints: ClassVar = [
+            models.UniqueConstraint(fields=["line", "kind"], name="station_unique_line_todo")
         ]
 
 

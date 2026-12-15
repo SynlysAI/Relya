@@ -2,7 +2,7 @@ import type { ColumnDef } from '@tanstack/react-table';
 import { ArrowUpRight, Lightbulb, LightbulbOff, Pause, Play, Power, Square } from 'lucide-react';
 import { useState } from 'react';
 import { Link } from 'react-router';
-import type { Job, Slot, StationState } from './api';
+import type { Job, Slot, StationState, Todo } from './api';
 import { DataTable, label, PageHeading, Section, Status, time, useWorkspace } from './ui';
 
 const jobColumns: ColumnDef<Job, unknown>[] = [
@@ -14,11 +14,13 @@ const jobColumns: ColumnDef<Job, unknown>[] = [
 
 export function Dashboard() {
   const { state, admin, operate, review, busy, act } = useWorkspace();
-  const { station, slots, jobs, alarms, simulator } = state;
+  const { station, slots, jobs, alarms, todos, simulator } = state;
   const storage = slots.filter((slot) => slot.kind === 'storage');
   const buffers = slots.filter((slot) => slot.kind === 'buffer');
   const activeJobs = jobs.filter((job) => ['pending', 'running', 'awaiting_confirmation', 'awaiting_review'].includes(job.status));
   const openAlarms = alarms.filter((alarm) => alarm.status === 'open');
+  const openTodos = todos.filter((todo) => todo.status === 'open').sort((a, b) =>
+    Number(b.kind === 'review') - Number(a.kind === 'review') || a.created_at.localeCompare(b.created_at));
   const controls = [
     { name: '初始化', command: 'initialize', icon: Power },
     { name: '暂停', command: 'pause', icon: Pause },
@@ -88,6 +90,9 @@ export function Dashboard() {
         </form>
       </details>}
     </Section>
+    <Section title="待处理事项">
+      <DataTable name="待处理事项" data={openTodos} columns={todoColumns} empty="当前没有待处理事项。" />
+    </Section>
     <Section title="进行中任务">
       <DataTable name="进行中任务" data={activeJobs} columns={jobColumns} empty="暂无进行中的任务。" />
     </Section>
@@ -118,6 +123,15 @@ function SlotSummary({ slots, kind, title }: { slots: Slot[]; kind: Slot['kind']
 type Alarm = StationState['alarms'][number];
 type Audit = StationState['audit'][number];
 type Outbox = StationState['outbox'][number];
+type TodoRow = Todo;
+
+const todoColumns: ColumnDef<TodoRow, unknown>[] = [
+  { header: '类型', accessorKey: 'kind', cell: ({ row }) => label(row.original.kind) },
+  { header: '事项', accessorKey: 'message' },
+  { header: '发生时间', accessorKey: 'created_at', cell: ({ row }) => time(row.original.created_at) },
+  { id: 'actions', header: '操作', cell: ({ row }) => row.original.kind === 'review'
+    ? <Link to="stocktake">去盘点</Link> : <Link to="outbound">查看交接</Link> },
+];
 
 const alarmColumns: ColumnDef<Alarm, unknown>[] = [
   { header: '告警', accessorKey: 'message', cell: ({ row }) => <div className="cell-stack"><span>{row.original.message}</span><code>{row.original.code}</code></div> },

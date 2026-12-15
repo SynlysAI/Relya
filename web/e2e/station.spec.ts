@@ -202,10 +202,15 @@ test('M2 viewer is denied intake actions and return-source lookup', async ({ pag
     'inbound.start': { barcode: 'UNAUTHORIZED' },
     'return.start': { barcode: 'UNAUTHORIZED' },
     'return.confirm': { job_id: jobId },
+    'outbound.terminate': { job_id: jobId },
+    'stocktake.review': { job_id: jobId, decisions: [{ slot_id: randomUUID(), decision: 'apply' }] },
     'simulator.buffer': { barcode: 'UNAUTHORIZED' },
   })) {
     expect((await action(page, name, data)).status()).toBe(403);
   }
+  await page.getByRole('link', { name: '盘点', exact: true }).click();
+  await expect(page.getByRole('button', { name: '开始盘点' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '提交复核' })).toHaveCount(0);
   expect((await page.request.get('/api/v1/stations/demo/returns/source?barcode=MAT-0002')).status()).toBe(403);
   expect((await stationState(page)).jobs.map(({ id }) => id)).toEqual(state.jobs.map(({ id }) => id));
 });
@@ -360,4 +365,125 @@ test('M1 confirms and reverses a storage allocation restriction', async ({ page 
     await expect(detail.getByRole('status')).toContainText(`J-01 已${action}`);
     await expect(slot).toHaveAccessibleName(`J-01 ${status}`);
   }
+});
+
+test('M2 terminates a handoff, keeps last known positions and closes the pickup todo', async ({ page }) => {
+  await signIn(page);
+  // M1 批量停用用例留下了停用的 BUFFER-01，先恢复一个空闲交接位。
+  const disabled = (await stationState(page)).slots.filter((slot) => slot.kind === 'buffer' && !slot.enabled);
+  if (disabled.length) {
+    expect((await action(page, 'buffer.toggle', {
+      slot_ids: disabled.map((slot) => slot.id), enabled: true, reason: '出库验收恢复',
+    })).ok()).toBeTruthy();
+  }
+  await page.getByRole('link', { name: '出库', exact: true }).click();
+  await page.getByLabel('领用单').fill('OUT-E2E-TERM');
+  await page.getByLabel('物料条码').fill('E2E-TERM-1\nE2E-TERM-2');
+  await page.getByRole('button', { name: '开始出库' }).click();
+  const pickup = page.getByRole('row').filter({ hasText: 'E2E-TERM-1' }).getByRole('button', { name: '确认出库' });
+  await expect(pickup).toBeVisible({ timeout: 15_000 });
+  const before = await stationState(page);
+  const job = before.jobs.find((entry) => entry.kind === 'outbound' && entry.reference === 'OUT-E2E-TERM')!;
+  expect(job.lines.map((line) => line.status)).toEqual(['awaiting_confirmation', 'pending']);
+  expect(job.lines[0].last_known.unknown).toBe(false);
+  expect(job.lines[0].arrived_at).toBeTruthy();
+  const buffer = before.slots.find((slot) => slot.id === job.lines[0].buffer_id)!;
+  expect(buffer.barcode).toBe('E2E-TERM-1');
+  expect(before.todos.filter((todo) => todo.status === 'open').map((todo) => todo.kind)).toContain('pickup');
+
+  await page.getByRole('link', { name: '站端总览' }).click();
+  await expect(page.getByRole('region', { name: '待处理事项' }).getByText('取板 E2E-TERM-1')).toBeVisible();
+  await page.getByRole('link', { name: '出库', exact: true }).click();
+  await page.getByRole('button', { name: '终止交接' }).click();
+  const dialog = page.locator('.termination');
+  await expect(dialog).toContainText('将终止 2 件未完成物料');
+  await expect(dialog).toContainText('E2E-TERM-1 · 待取板 · 最后已知 ' + buffer.code);
+  await expect(dialog).toContainText('待取板物料保留在交接位');
+  await dialog.getByLabel('终止原因').fill('领用方取消剩余物料');
+  await dialog.getByRole('button', { name: '确认终止' }).click();
+  await expect(page.getByText('已终止交接，2 件未完成物料保留最后已知位置。')).toBeVisible();
+  await expect(page.getByRole('button', { name: '终止交接' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '确认出库' })).toHaveCount(0);
+  const after = await stationState(page);
+  const terminated = after.jobs.find((entry) => entry.id === job.id)!;
+  expect(terminated.status).toBe('cancelled');
+  expect(terminated.lines.map((line) => line.status)).toEqual(['cancelled', 'cancelled']);
+  expect(terminated.lines[0].last_known).toEqual({ slot_id: buffer.id, code: buffer.code, unknown: false });
+  expect(terminated.lines[1].last_known.code).toBe('C-02');
+  expect(after.slots.find((slot) => slot.id === buffer.id)).toMatchObject({ barcode: 'E2E-TERM-1', status: 'occupied' });
+  expect(after.slots.find((slot) => slot.code === 'C-02')).toMatchObject({ barcode: 'E2E-TERM-2', status: 'occupied' });
+  expect(after.outbox.filter((event) => event.kind === 'OUT' && event.line_id && job.lines.some((line) => line.id === event.line_id))).toHaveLength(0);
+  expect(after.todos.filter((todo) => todo.status === 'open')).toHaveLength(0);
+  expect(after.todos.map((todo) => todo.decision)).toContain('terminated');
+  expect(after.audit.some((row) => row.action === 'outbound.terminate' && String(row.detail).includes('领用方取消剩余物料'))).toBe(true);
+  await page.getByRole('link', { name: '站端总览' }).click();
+  await expect(page.getByText('当前没有待处理事项。')).toBeVisible();
+});
+
+test('M2 reviews stocktake differences row by row with read failure and reason', async ({ page }) => {
+  await signIn(page);
+  const started = await action(page, 'stocktake.start', { scope: 'J' });
+  expect(started.ok()).toBeTruthy();
+  const jobId = (await started.json()).job.id as string;
+  const state = await stationState(page);
+  const zone = state.slots.filter((slot) => slot.zone === 'J');
+  expect(zone).toHaveLength(4);
+  const code = (suffix: string) => zone.find((slot) => slot.code === suffix)!;
+  for (const [slot, payload] of [
+    [code('J-01'), { barcode: 'E2E-INV-B' }],
+    [code('J-02'), { barcode: null }],
+    [code('J-03'), { read_failed: true }],
+    [code('J-04'), { barcode: null }],
+  ] as const) {
+    expect((await action(page, 'stocktake.observe', { job_id: jobId, slot_id: slot.id, ...payload })).ok()).toBeTruthy();
+  }
+  expect((await action(page, 'stocktake.submit', { job_id: jobId })).ok()).toBeTruthy();
+  await page.getByRole('link', { name: '盘点', exact: true }).click();
+  const table = page.getByRole('region', { name: '盘点差异' });
+  await expect(table.getByRole('row')).toHaveCount(4);
+  await expect(table.getByRole('row').filter({ hasText: 'J-01' })).toContainText('多出');
+  await expect(table.getByRole('row').filter({ hasText: 'J-02' })).toContainText('缺失');
+  await expect(table.getByRole('row').filter({ hasText: 'J-03' })).toContainText('读取失败');
+  await expect(page.getByText('已复核 0 / 3 项')).toBeVisible();
+  await expect(page.getByRole('button', { name: '提交复核' })).toBeDisabled();
+
+  await table.getByRole('checkbox', { name: '选择 J-02' }).check();
+  await table.getByLabel('J-02 复核原因').fill('实盘为空');
+  await page.getByRole('button', { name: '提交复核' }).click();
+  await expect(page.getByText('已复核 1 项，剩余 2 项。')).toBeVisible();
+  const partial = await stationState(page);
+  // 范围预留到整场复核完成才释放，中途只改变账面条码。
+  expect(partial.slots.find((slot) => slot.code === 'J-02')).toMatchObject({ barcode: null, reserved_by: jobId });
+  expect(partial.jobs.find((job) => job.id === jobId)!.status).toBe('awaiting_review');
+  expect(partial.slots.find((slot) => slot.code === 'J-03')!.status).toBe('unknown');
+  await expect(page.getByRole('row').filter({ hasText: 'J-02' })).toContainText('operator · ');
+
+  await page.getByRole('row').filter({ hasText: 'J-03' }).getByRole('button', { name: '重读' }).click();
+  await page.getByLabel('空库位').check();
+  await page.getByRole('button', { name: '记录重读' }).click();
+  await expect(page.getByText('已记录 J-03。')).toBeVisible();
+  await expect(table.getByRole('row')).toHaveCount(3);
+
+  await table.getByRole('checkbox', { name: '选择 J-01' }).check();
+  await table.getByLabel('J-01 复核决策').selectOption('apply');
+  await table.getByLabel('J-01 复核原因').fill('多出物料已核实');
+  await page.getByRole('button', { name: '提交复核' }).click();
+  await expect(page.getByText('已复核 1 项，剩余 0 项。')).toBeVisible();
+  const done = await stationState(page);
+  const job = done.jobs.find((entry) => entry.id === jobId)!;
+  expect(job.status).toBe('completed');
+  expect(job.differences!.map((row) => [row.code, row.decision])).toEqual([['J-01', 'apply'], ['J-02', 'apply']]);
+  expect(done.slots.find((slot) => slot.code === 'J-01')).toMatchObject({ barcode: 'E2E-INV-B', status: 'occupied' });
+  expect(done.slots.find((slot) => slot.code === 'J-02')).toMatchObject({ barcode: null, status: 'empty' });
+  expect(done.slots.find((slot) => slot.code === 'J-03')).toMatchObject({ status: 'empty' });
+  expect(done.outbox.filter((event) => event.kind === 'ADJUST' && event.job_id === jobId)).toHaveLength(2);
+  expect(done.outbox.filter((event) => event.kind === 'SNAPSHOT')).toHaveLength(0);
+  await expect(page.getByText('选区盘点不生成全站快照')).toBeVisible();
+  await expect(page.getByRole('button', { name: '提交复核' })).toHaveCount(0);
+  await expect(page.getByRole('row').filter({ hasText: 'J-01' })).toContainText('按实盘调整');
+  await expect(page.getByRole('row').filter({ hasText: 'J-01' })).toContainText('多出物料已核实');
+  const reviews = done.audit.filter((row) => row.action === 'stocktake.review').map((row) => String(row.detail));
+  expect(reviews).toHaveLength(2);
+  expect(reviews[0]).toContain('多出物料已核实');
+  expect(reviews.join(' ')).toContain('实盘为空');
 });

@@ -194,6 +194,7 @@ class StationProjection(serializers.Serializer):
     outbox = serializers.ListField(child=serializers.DictField())
     schedules = serializers.ListField(child=serializers.DictField())
     intents = serializers.ListField(child=serializers.DictField())
+    todos = serializers.ListField(child=serializers.DictField())
     simulator = serializers.DictField(child=serializers.BooleanField())
 
 

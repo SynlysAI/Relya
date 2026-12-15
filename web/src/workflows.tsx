@@ -188,16 +188,77 @@ function Receive() {
   </>;
 }
 
+const lineLabels: Record<string, string> = {
+  pending: '待搬运', running: '搬运中', awaiting_confirmation: '待取板',
+  completed: '已取走', cancelled: '已终止', failed: '位置待核对',
+};
+const deliveryLabels: Record<string, string> = {
+  pending: '待投递', retry: '重试中', dead_letter: '待人工补传', delivered: '已接收',
+};
+
+/** 出库行的站端状态，按逐件交接语义显示。 */
+export function LineStatus({ value }: { value: string }) {
+  return <span className={`status status-${value}`}>{lineLabels[value] ?? label(value)}</span>;
+}
+
+/** 事实投递到 Plane 的进度，仅在收到成功回执后显示已接收。 */
+export function deliveryLabel(status: string | undefined) {
+  return status ? deliveryLabels[status] ?? label(status) : '—';
+}
+
+function TerminateHandoff({ job, onTerminated }: { job: Job; onTerminated: (message: string) => void }) {
+  const { act, busy } = useWorkspace();
+  const [confirm, setConfirm] = useState(false);
+  const [reason, setReason] = useState('');
+  const unfinished = job.lines.filter((line) => line.status !== 'completed');
+  const picked = job.lines.length - unfinished.length;
+  if (!confirm) {
+    return <button type="button" className="compact" disabled={busy} onClick={() => setConfirm(true)}>终止交接</button>;
+  }
+  const inTransit = unfinished.some((line) => line.status === 'running');
+  return <div className="inline-confirmation termination">
+    <div className="termination-detail">
+      <p>将终止 {unfinished.length} 件未完成物料{picked > 0 && `，已取走的 ${picked} 件记录和出库事实保留`}：</p>
+      <ul className="termination-lines">
+        {unfinished.map((line) => <li key={line.id}>
+          <code>{line.barcode}</code> · {lineLabels[line.status]} · 最后已知 <code>{line.last_known.code}</code>
+          {line.last_known.unknown && ' · 待核对'}
+        </li>)}
+      </ul>
+      <p className="muted">
+        {inTransit
+          ? '在途物料的来源位和交接位将标记为待核对，并生成位置核对待办。'
+          : '待取板物料保留在交接位，待搬运物料保留在来源库位。'}
+        终止不生成 OUT，滞留板料按现场规程处理。
+      </p>
+      <label>终止原因<input name="reason" maxLength={120} value={reason} onChange={(event) => setReason(event.target.value)} /></label>
+    </div>
+    <button type="button" onClick={() => setConfirm(false)}>保留任务</button>
+    <button type="button" className="primary" disabled={busy} onClick={async () => {
+      const result = await act<{ terminated: unknown[]; picked: number }>('outbound.terminate', {
+        job_id: job.id, reason: reason.trim(),
+      });
+      if (result) {
+        setConfirm(false);
+        setReason('');
+        onTerminated(`已终止交接，${unfinished.length} 件未完成物料保留最后已知位置${picked ? `，已取走 ${picked} 件` : ''}。`);
+      }
+    }}>确认终止</button>
+  </div>;
+}
+
 function Outbound() {
   const { state, operate, act, busy } = useWorkspace();
   const [reference, setReference] = useState('');
   const [barcodes, setBarcodes] = useState('');
+  const [feedback, setFeedback] = useState('');
   const jobs = state.jobs.filter((job) => job.kind === 'outbound');
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const scanned = [...new Set(barcodes.split(/[\n\r,，]+/).map((value) => value.trim()).filter(Boolean))];
     if (!scanned.length || !reference.trim()) return;
+    setFeedback('');
     if (await act('outbound.start', { reference: reference.trim(), barcodes: scanned })) {
       setReference('');
       setBarcodes('');
@@ -222,13 +283,64 @@ function Outbound() {
       </form>
     </Section>}
     <Section title="出库任务">
-      <TransferJobs jobs={jobs} />
+      {feedback && <div className="receipt-feedback"><Notice>{feedback}</Notice></div>}
+      <OutboundJobs jobs={jobs} onTerminated={setFeedback} />
     </Section>
   </>;
 }
 
-function TransferJobs({ jobs, confirmReceipt }: { jobs: Job[]; confirmReceipt?: (job: Job) => Promise<void> }) {
+function OutboundJobs({ jobs, onTerminated }: { jobs: Job[]; onTerminated: (message: string) => void }) {
   const { state, operate, act, busy } = useWorkspace();
+  const slots = new Map(state.slots.map((slot) => [slot.id, slot]));
+  const deliveries = new Map(state.outbox.filter((event) => event.kind === 'OUT' && event.line_id)
+    .map((event) => [event.line_id!, event.status]));
+  const confirmations = jobs.filter((job) => job.status === 'awaiting_confirmation').length;
+  const columns: ColumnDef<Job, unknown>[] = [
+    { header: '领用单', accessorKey: 'reference', cell: ({ row }) => {
+      const job = row.original;
+      const picked = job.lines.filter((line) => line.status === 'completed').length;
+      return <div className="cell-stack">
+        <code>{job.reference || '—'}</code>
+        <span className="muted">已取走 {picked} / {job.lines.length}</span>
+      </div>;
+    } },
+    { header: '任务状态', accessorKey: 'status', cell: ({ row }) => <Status value={row.original.status} /> },
+    { header: '物料', id: 'lines', cell: ({ row }) => {
+      const job = row.original;
+      return <ul className="job-lines">
+        {job.lines.map((line) => <li key={line.id}>
+          <code>{line.barcode || '—'}</code>
+          <span>{line.slot_id && slots.get(line.slot_id)?.code} → {line.buffer_id ? slots.get(line.buffer_id)?.code : '—'}</span>
+          <LineStatus value={line.status} />
+          {['awaiting_confirmation', 'cancelled', 'failed'].includes(line.status) && <span className="muted">
+            最后已知 {line.last_known.code}{line.last_known.unknown && ' · 待核对'}
+          </span>}
+          {line.arrived_at && <span className="muted">搬运完成 {time(line.arrived_at)}</span>}
+          <span className="muted">Plane {deliveryLabel(deliveries.get(line.id))}</span>
+          {operate && line.status === 'awaiting_confirmation' && <button
+            className="compact" type="button" disabled={busy} onClick={() =>
+              void act('outbound.confirm', { job_id: job.id, line_id: line.id })}>确认出库</button>}
+        </li>)}
+      </ul>;
+    } },
+    { header: '创建时间', accessorKey: 'created_at', cell: ({ row }) => time(row.original.created_at) },
+  ];
+  if (operate) columns.push({
+    id: 'actions', header: '操作', cell: ({ row }) => {
+      const job = row.original;
+      if (!['pending', 'running', 'awaiting_confirmation'].includes(job.status)) return null;
+      if (job.lines.every((line) => line.status === 'pending')) return <CancelJob job={job} />;
+      return <TerminateHandoff job={job} onTerminated={onTerminated} />;
+    },
+  });
+  return <>
+    {confirmations > 0 && <p className="muted handoff-hint">当前交接 {confirmations} 件待取板，确认取走仅作用于所选物料。</p>}
+    <DataTable name="出库任务" data={jobs} columns={columns} empty="暂无出库任务。" />
+  </>;
+}
+
+function TransferJobs({ jobs, confirmReceipt }: { jobs: Job[]; confirmReceipt?: (job: Job) => Promise<void> }) {
+  const { state, operate, busy } = useWorkspace();
   const slots = new Map(state.slots.map((slot) => [slot.id, slot.code]));
   const columns: ColumnDef<Job, unknown>[] = [
     { header: '单据', accessorKey: 'reference', cell: ({ row }) => {
@@ -244,14 +356,11 @@ function TransferJobs({ jobs, confirmReceipt }: { jobs: Job[]; confirmReceipt?: 
       return <ul className="job-lines">
         {job.lines.map((line) => <li key={line.id}>
           <code>{line.barcode || '—'}</code>
-          {job.kind !== 'outbound' && line.buffer_id && <span>{slots.get(line.buffer_id)} →</span>}
-          <span>{line.slot_id && slots.get(line.slot_id)}</span>
-          {job.kind === 'outbound' ? <Status value={line.status} /> : <span className="muted">
-            {line.status === 'pending' ? '等待模拟搬运回报' : line.status === 'awaiting_confirmation' ? '模拟搬运已到位' : label(line.status)}
-          </span>}
-          {operate && job.kind === 'outbound' && line.status === 'awaiting_confirmation' && <button
-            className="compact" type="button" disabled={busy} onClick={() =>
-              void act('outbound.confirm', { job_id: job.id, line_id: line.id })}>确认出库</button>}
+          <span>{line.buffer_id && slots.get(line.buffer_id)} → {slots.get(line.slot_id ?? '')}</span>
+          <span className="muted">
+            {line.status === 'pending' ? '等待派发' : line.status === 'running' ? '搬运中'
+              : line.status === 'awaiting_confirmation' ? '搬运已到位，等待确认' : label(line.status)}
+          </span>
         </li>)}
       </ul>;
     } },
@@ -265,7 +374,7 @@ function TransferJobs({ jobs, confirmReceipt }: { jobs: Job[]; confirmReceipt?: 
           type="button" disabled={busy} onClick={() => void confirmReceipt(job)}>
           确认{label(job.kind)}
         </button>}
-        {(job.kind === 'outbound' || job.status === 'pending') && <CancelJob job={job} />}
+        {job.status === 'pending' && <CancelJob job={job} />}
       </div>;
     },
   });
@@ -274,13 +383,8 @@ function TransferJobs({ jobs, confirmReceipt }: { jobs: Job[]; confirmReceipt?: 
 
 type Schedule = StationState['schedules'][number];
 type Difference = NonNullable<Job['differences']>[number];
-
-const differenceColumns: ColumnDef<Difference, unknown>[] = [
-  { header: '库位', accessorKey: 'code', cell: ({ row }) => <code>{row.original.code}</code> },
-  { header: '账面条码', accessorKey: 'expected', cell: ({ row }) => <code>{row.original.expected || '—'}</code> },
-  { header: '实盘条码', accessorKey: 'observed', cell: ({ row }) => <code>{row.original.observed || '—'}</code> },
-  { header: '差异', accessorKey: 'kind', cell: ({ row }) => label(row.original.kind) },
-];
+type Choice = { decision: 'apply' | 'keep'; reason: string };
+type ReviewResult = { reviewed: number; failed: { code: string; message: string }[]; remaining: number };
 
 export function Stocktake() {
   const { state, act, busy, review, operate } = useWorkspace();
@@ -348,52 +452,174 @@ export function Stocktake() {
 }
 
 function StocktakeDetail({ job }: { job: Job }) {
-  const { act, busy, operate, review } = useWorkspace();
+  const { state, act, busy, operate, review } = useWorkspace();
   const [emptySlot, setEmptySlot] = useState(false);
+  const [readFailed, setReadFailed] = useState(false);
+  const [rereading, setRereading] = useState('');
+  const [filter, setFilter] = useState('');
+  const [selected, setSelected] = useState<string[]>([]);
+  const [choices, setChoices] = useState<Record<string, Choice>>({});
+  const [feedback, setFeedback] = useState('');
+  const [failure, setFailure] = useState('');
   const slots = job.observations ?? [];
   const completed = slots.filter((slot) => slot.recorded).length;
-  const [observed, setObserved] = useState('');
+  const failedReads = slots.filter((slot) => slot.read_failed).length;
+  const differences = job.differences ?? [];
+  const undecided = differences.filter((row) => !row.decision);
+  const reviewing = review && job.status === 'awaiting_review';
+  const shown = filter ? differences.filter((row) => row.kind === filter) : differences;
+  const counts = ['extra', 'missing', 'mismatch', 'read_failed']
+    .map((kind) => [kind, differences.filter((row) => row.kind === kind).length] as const)
+    .filter(([, count]) => count > 0);
+  const events = state.outbox.filter((event) => event.job_id === job.id);
+  const snapshot = events.find((event) => event.kind === 'SNAPSHOT');
+  const adjustments = events.filter((event) => event.kind === 'ADJUST');
+  const chosen = undecided.filter((row) => selected.includes(row.slot_id));
+
+  function toggle(slotId: string) {
+    setSelected((current) => current.includes(slotId)
+      ? current.filter((id) => id !== slotId) : [...current, slotId]);
+  }
+
+  function choose(slotId: string, patch: Partial<Choice>) {
+    setChoices((current) => {
+      const base: Choice = current[slotId] ?? { decision: 'apply', reason: '' };
+      return { ...current, [slotId]: { ...base, ...patch } };
+    });
+  }
 
   async function observe(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     const data = new FormData(form);
-    const barcode = read(data, 'barcode');
-    if (!emptySlot && !barcode) return;
-    if (await act('stocktake.observe', { job_id: job.id, slot_id: read(data, 'slot_id'), barcode: emptySlot ? null : barcode })) {
-      setObserved(slots.find((slot) => slot.slot_id === read(data, 'slot_id'))?.code ?? '');
+    const slotId = rereading || read(data, 'slot_id');
+    const none = emptySlot || readFailed;
+    const recorded = await act('stocktake.observe', {
+      job_id: job.id, slot_id: slotId, barcode: none ? null : read(data, 'barcode'), read_failed: readFailed,
+    });
+    if (recorded) {
+      setFeedback(`已记录 ${slots.find((slot) => slot.slot_id === slotId)?.code ?? ''}${readFailed ? '（读取失败）' : ''}。`);
       form.reset();
       setEmptySlot(false);
+      setReadFailed(false);
+      setRereading('');
       form.querySelector<HTMLSelectElement>('[name="slot_id"]')?.focus();
     }
   }
 
+  async function submitReview() {
+    const decisions = chosen.map((row) => ({
+      slot_id: row.slot_id,
+      decision: row.read_failed ? 'keep' : choices[row.slot_id]?.decision ?? 'apply',
+      reason: choices[row.slot_id]?.reason ?? '',
+    }));
+    if (!decisions.length) return;
+    setFeedback('');
+    setFailure('');
+    await act<ReviewResult>('stocktake.review', { job_id: job.id, decisions }, {
+      onSuccess: (result) => {
+        setSelected([]);
+        setFeedback(`已复核 ${result.reviewed} 项，剩余 ${result.remaining} 项。`);
+        if (result.failed.length) setFailure(result.failed.map((item) => item.message).join(' '));
+      },
+      onError: setFailure,
+    });
+  }
+
+  const differenceColumns: ColumnDef<Difference, unknown>[] = [];
+  if (reviewing) differenceColumns.push({
+    id: 'select', header: '复核', cell: ({ row }) => <input type="checkbox"
+      aria-label={`选择 ${row.original.code}`}
+      checked={selected.includes(row.original.slot_id)} disabled={busy}
+      onChange={() => toggle(row.original.slot_id)} />,
+  });
+  differenceColumns.push(
+    { header: '库位', accessorKey: 'code', cell: ({ row }) => <code>{row.original.code}</code> },
+    { header: '账面条码', accessorKey: 'expected', cell: ({ row }) => <code>{row.original.expected || '—'}</code> },
+    { header: '实盘条码', accessorKey: 'observed', cell: ({ row }) => row.original.read_failed
+      ? <Status value="read_failed" /> : <code>{row.original.observed || '空位'}</code> },
+    { header: '差异', accessorKey: 'kind', cell: ({ row }) => label(row.original.kind) },
+  );
+  differenceColumns.push({
+    id: 'decision', header: '决策', cell: ({ row }) => {
+      const item = row.original;
+      if (item.decision) return <span>{label(item.decision)}{item.reason && <span className="muted"> · {item.reason}</span>}</span>;
+      if (!reviewing) return <span className="muted">—</span>;
+      if (item.read_failed) return <span>{label('keep')}</span>;
+      return <select aria-label={`${item.code} 复核决策`} value={choices[item.slot_id]?.decision ?? 'apply'}
+        disabled={busy} onChange={(event) => choose(item.slot_id, { decision: event.target.value as Choice['decision'] })}>
+        <option value="apply">{label('apply')}</option>
+        <option value="keep">{label('keep')}</option>
+      </select>;
+    },
+  });
+  differenceColumns.push({
+    id: 'reason', header: '原因', cell: ({ row }) => {
+      const item = row.original;
+      if (item.decision) return <span className="muted">{item.reviewed_by || '系统'} · {time(item.reviewed_at ?? '')}</span>;
+      if (!reviewing) return <span className="muted">—</span>;
+      return <span className="review-reason">
+        <input aria-label={`${item.code} 复核原因`} maxLength={120} value={choices[item.slot_id]?.reason ?? ''}
+          disabled={busy} onChange={(event) => choose(item.slot_id, { reason: event.target.value })} />
+        {item.read_failed && operate && <button type="button" className="compact" disabled={busy}
+          onClick={() => setRereading(item.slot_id)}>重读</button>}
+      </span>;
+    },
+  });
+
   return <>
-    {operate && job.status === 'running' && <>
-      <form className="section-form" onSubmit={observe}>
-        <label>盘点库位<select name="slot_id" defaultValue="" required>
-          <option value="">请选择库位</option>
-          {slots.map((slot) => <option key={slot.slot_id} value={slot.slot_id}>
-            {slot.code}{slot.recorded && (slot.barcode ? ` · ${slot.barcode}` : ' · 已记为空')}
-          </option>)}
-        </select></label>
-        <label>观测条码<input name="barcode" disabled={emptySlot} required={!emptySlot} autoComplete="off" maxLength={120} /></label>
-        <label className="checkbox"><input type="checkbox" checked={emptySlot} onChange={(event) => setEmptySlot(event.target.checked)} />空库位</label>
-        <button type="submit" className="primary" disabled={busy}>记录观测</button>
-        {observed && <span role="status" className="muted">已记录 {observed}</span>}
-      </form>
+    {operate && (job.status === 'running' || rereading) && <form className="section-form" onSubmit={observe}>
+      {job.status === 'running'
+        ? <label>盘点库位<select name="slot_id" defaultValue="" required>
+            <option value="">请选择库位</option>
+            {slots.map((slot) => <option key={slot.slot_id} value={slot.slot_id}>
+              {slot.code}{slot.recorded && (slot.read_failed ? ' · 读取失败' : slot.barcode ? ` · ${slot.barcode}` : ' · 已记为空')}
+            </option>)}
+          </select></label>
+        : <input type="hidden" name="slot_id" value={rereading} />}
+      <label>观测条码<input name="barcode" disabled={emptySlot || readFailed} required={!emptySlot && !readFailed}
+        autoComplete="off" maxLength={120} /></label>
+      <label className="checkbox"><input type="checkbox" checked={emptySlot} onChange={(event) => setEmptySlot(event.target.checked)} />空库位</label>
+      <label className="checkbox"><input type="checkbox" checked={readFailed} onChange={(event) => setReadFailed(event.target.checked)} />读取失败</label>
+      <button type="submit" className="primary" disabled={busy}>{rereading ? '记录重读' : '记录观测'}</button>
+      {rereading && <button type="button" onClick={() => { setRereading(''); setReadFailed(false); }}>取消重读</button>}
+    </form>}
+    {job.status === 'running' && <p className="muted stocktake-progress">
+      已记录 {completed} / {slots.length} 库位{failedReads > 0 && ` · 读取失败 ${failedReads}`}，读取失败可在复核阶段重读或按账面保留。
+    </p>}
+    {differences.length > 0 && ['awaiting_review', 'completed'].includes(job.status) && <>
+      <div className="action-strip stocktake-filters">
+        <div className="segment" role="group" aria-label="差异筛选">
+          <button type="button" aria-pressed={!filter} onClick={() => setFilter('')}>全部 {differences.length}</button>
+          {counts.map(([kind, count]) => <button key={kind} type="button" aria-pressed={filter === kind}
+            onClick={() => setFilter(kind)}>{label(kind)} {count}</button>)}
+        </div>
+        <span className="muted">已复核 {differences.length - undecided.length} / {differences.length} 项</span>
+      </div>
+      <DataTable name="盘点差异" data={shown} columns={differenceColumns}
+        empty={differences.length ? '该类型没有差异。' : '未发现盘点差异。'} />
+      {reviewing && <div className="action-strip">
+        <button type="button" className="primary" disabled={busy || !chosen.length} onClick={() => void submitReview()}>提交复核</button>
+        <span className="muted">已选 {chosen.length} 项 · 未选 {undecided.length - chosen.length} 项</span>
+      </div>}
     </>}
-    {job.differences && ['awaiting_review', 'completed'].includes(job.status) && <DataTable name="盘点差异"
-      data={job.differences} columns={differenceColumns} empty="未发现盘点差异。" />}
+    {feedback && <div className="receipt-feedback"><Notice>{feedback}</Notice></div>}
+    {failure && <div className="receipt-feedback"><Notice error>{failure}</Notice></div>}
+    <div className="action-strip stocktake-result">
+      <span>站端 <Status value={job.status} />{job.status === 'awaiting_review' && <span className="muted"> · 待复核 {undecided.length} 项</span>}</span>
+      <span className="muted">{job.scope === 'all'
+        ? `全站快照 ${snapshot ? deliveryLabel(snapshot.status) : job.status === 'completed' ? '未生成（含待核对位）' : '待复核完成'}`
+        : '选区盘点不生成全站快照'}</span>
+      {adjustments.length > 0 && <span className="muted">库存调整 {adjustments.map((event) => deliveryLabel(event.status)).join('、')}</span>}
+    </div>
     {(operate || review) && <div className="action-strip">
       {operate && job.status === 'running' && <>
         <button type="button" disabled={busy || completed < slots.length}
           onClick={() => void act('stocktake.submit', { job_id: job.id })}>提交盘点</button>
         <span className="muted">{completed} / {slots.length} 库位已记录</span>
       </>}
-      {review && job.status === 'awaiting_review' && <button type="button" disabled={busy} className="primary"
-        onClick={() => void act('stocktake.approve', { job_id: job.id })}>复核通过</button>}
       {operate && <CancelJob job={job} />}
     </div>}
   </>;
 }
+

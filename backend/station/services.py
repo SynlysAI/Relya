@@ -14,6 +14,7 @@ from .models import (
     Outbox,
     Slot,
     Station,
+    Todo,
 )
 from .simulator import Simulator
 from .topology import DEMO_GROUPS, demo_position
@@ -51,8 +52,13 @@ def _audit(station, action, detail, actor=None):
         station=station,
         action=action,
         detail=str(detail),
-        actor=actor.get_username() if actor else "system",
+        actor=_actor_name(actor),
     )
+
+
+def _actor_name(actor):
+    """返回审计和复核记录使用的操作者名称。"""
+    return actor.get_username() if actor else "system"
 
 
 def _alarm(station, code, message, job=None, severity="medium"):
@@ -118,6 +124,67 @@ def _move(source, destination, barcode):
     destination.save(update_fields=["barcode"])
 
 
+def _open_todo(station, job, line, kind, message):
+    """按作业行去重创建人工待办，重复回报不产生第二条。"""
+    todo, _ = Todo.objects.get_or_create(
+        station=station, job=job, line=line, kind=kind, defaults={"message": message[:240]}
+    )
+    return todo
+
+
+def _close_todo(line, kind, decision, actor):
+    """关闭待办并记录决策与操作者，重复关闭保持首次结果。"""
+    Todo.objects.filter(line=line, kind=kind, status=Todo.Status.OPEN).update(
+        status=Todo.Status.DONE,
+        decision=decision,
+        resolved_by=_actor_name(actor),
+        resolved_at=timezone.now(),
+    )
+
+
+def _last_known(line):
+    """返回最后已知位置：设备回报到达后是交接位，否则是来源位。"""
+    slot = line.buffer if line.arrived_at and line.buffer_id else line.slot
+    return {"slot_id": str(slot.pk), "code": slot.code, "unknown": slot.unknown}
+
+
+def _line_position_known(line):
+    """在途物料的来源位和交接位都已核实时才算位置明确。"""
+    candidates = [line.slot] + ([line.buffer] if line.buffer_id else [])
+    return not any(slot.unknown for slot in candidates)
+
+
+def _resolve_position_todos(station, actor):
+    """盘点核对来源位与交接位后关闭位置核对待办。"""
+    todos = Todo.objects.filter(
+        station=station, kind=Todo.Kind.REVIEW, status=Todo.Status.OPEN
+    ).select_related("line__slot", "line__buffer")
+    for todo in todos:
+        if _line_position_known(todo.line):
+            todo.status = Todo.Status.DONE
+            todo.decision = "observed"
+            todo.resolved_by = _actor_name(actor)
+            todo.resolved_at = timezone.now()
+            todo.save(update_fields=["status", "decision", "resolved_by", "resolved_at"])
+
+
+def _serialize_todo(todo):
+    """返回待办及其关闭决策。"""
+    return {
+        "id": str(todo.pk),
+        "kind": todo.kind,
+        "status": todo.status,
+        "message": todo.message,
+        "job_id": str(todo.job_id),
+        "line_id": str(todo.line_id),
+        "barcode": todo.line.barcode,
+        "decision": todo.decision,
+        "resolved_by": todo.resolved_by,
+        "resolved_at": todo.resolved_at.isoformat() if todo.resolved_at else None,
+        "created_at": todo.created_at.isoformat(),
+    }
+
+
 def _serialize_slot(slot):
     """返回站端库位视图。"""
     status = "empty"
@@ -164,6 +231,10 @@ def _slot_projection(station):
 
 def _serialize_job(job):
     """返回作业、单件进度和盘点观察。"""
+    if "lines" in getattr(job, "_prefetched_objects_cache", {}):
+        lines = job.lines.all()
+    else:
+        lines = job.lines.select_related("slot", "buffer", "source_line__job", "source_line__slot")
     data = {
         "id": str(job.pk),
         "kind": job.kind,
@@ -177,11 +248,13 @@ def _serialize_job(job):
                 "status": line.status,
                 "slot_id": str(line.slot_id),
                 "buffer_id": str(line.buffer_id) if line.buffer_id else None,
+                "arrived_at": line.arrived_at.isoformat() if line.arrived_at else None,
+                "last_known": _last_known(line),
                 "return_source": (
                     _serialize_return_source(line.source_line) if line.source_line_id else None
                 ),
             }
-            for line in job.lines.all()
+            for line in lines
         ],
     }
     if job.kind == Job.Kind.STOCKTAKE:
@@ -193,6 +266,7 @@ def _serialize_job(job):
                 "code": row.slot.code,
                 "recorded": row.recorded,
                 "barcode": row.observed,
+                "read_failed": row.read_failed,
             }
             for row in observations
         ]
@@ -202,16 +276,33 @@ def _serialize_job(job):
                 "code": row.slot.code,
                 "expected": row.expected,
                 "observed": row.observed,
-                "kind": "extra"
-                if row.expected is None
-                else "missing"
-                if row.observed is None
-                else "mismatch",
+                "kind": _difference_kind(row),
+                "read_failed": row.read_failed,
+                "decision": row.decision,
+                "reason": row.reason,
+                "reviewed_at": row.reviewed_at.isoformat() if row.reviewed_at else None,
+                "reviewed_by": row.reviewed_by,
             }
             for row in observations
-            if row.recorded and row.expected != row.observed
+            if _is_difference(row)
         ]
     return data
+
+
+def _is_difference(row):
+    """读取失败或实盘与账面不一致的观测才需要复核。"""
+    return row.recorded and (row.read_failed or row.expected != row.observed)
+
+
+def _difference_kind(row):
+    """区分补录、清除、条码修正和读取失败。"""
+    if row.read_failed:
+        return "read_failed"
+    if row.expected is None:
+        return "extra"
+    if row.observed is None:
+        return "missing"
+    return "mismatch"
 
 
 def _serialize_alarm(alarm):
@@ -234,6 +325,9 @@ def _serialize_outbox(event):
         "status": event.status,
         "attempts": event.attempts,
         "occurred_at": event.occurred_at.isoformat(),
+        "job_id": str(event.job_id),
+        "line_id": event.payload.get("line_id"),
+        "barcode": event.payload.get("barcode"),
     }
 
 
@@ -277,10 +371,23 @@ def station_state(station):
         if remaining:
             intents.append({"reference": intent.reference, "barcodes": remaining})
     history = station.jobs.order_by("-created_at").prefetch_related(
-        "lines__source_line__job", "lines__source_line__slot",
+        "lines__slot",
+        "lines__buffer",
+        "lines__source_line__job",
+        "lines__source_line__slot",
     )
     jobs = list(history.filter(status__in=ACTIVE))
     jobs.extend(history.exclude(status__in=ACTIVE)[:100])
+    todos = list(
+        station.todos.select_related("line")
+        .filter(status=Todo.Status.OPEN)
+        .order_by("created_at", "pk")
+    )
+    todos.extend(
+        station.todos.select_related("line")
+        .filter(status=Todo.Status.DONE)
+        .order_by("-resolved_at", "pk")[:50]
+    )
     return {
         "station": station_summary(station),
         "simulator": {
@@ -310,6 +417,7 @@ def station_state(station):
             _serialize_schedule(schedule) for schedule in station.schedules.order_by("scope", "pk")
         ],
         "intents": intents,
+        "todos": [_serialize_todo(todo) for todo in todos],
     }
 
 
@@ -499,7 +607,18 @@ def _outbound_confirm(station, actor, payload):
     buffer.save(update_fields=["barcode", "reserved_by"])
     line.status = Job.Status.COMPLETED
     line.save(update_fields=["status"])
-    _emit(station, job, Outbox.Kind.OUT, {"barcode": line.barcode, "reference": job.reference})
+    _close_todo(line, Todo.Kind.PICKUP, "picked", actor)
+    _emit(
+        station,
+        job,
+        Outbox.Kind.OUT,
+        {
+            "barcode": line.barcode,
+            "reference": job.reference,
+            "job_id": str(job.pk),
+            "line_id": str(line.pk),
+        },
+    )
     next_status = (
         Job.Status.PENDING
         if job.lines.filter(status=Job.Status.PENDING).exists()
@@ -514,14 +633,93 @@ def _outbound_confirm(station, actor, payload):
 
 
 def _cancel(station, actor, payload):
-    """取消作业，保留已观察到的板料位置。"""
+    """取消尚未派发的作业，保留已观察到的板料位置。"""
     job = _job(station, payload)
     _require_status(job, *ACTIVE)
-    if job.kind in (Job.Kind.INBOUND, Job.Kind.RETURN):
+    if job.kind in (Job.Kind.INBOUND, Job.Kind.RETURN, Job.Kind.OUTBOUND):
         _require_status(job, Job.Status.PENDING)
+    if job.kind == Job.Kind.OUTBOUND and job.lines.exclude(status=Job.Status.PENDING).exists():
+        raise DomainError(
+            "INVALID_STATE", "已有物料在途或待取板，请使用终止交接并核对位置。"
+        )
     _finish(job, Job.Status.CANCELLED)
     _audit(station, "job.cancel", job.pk, actor)
     return {"job": _serialize_job(job)}
+
+
+def _terminate_outbound(job, actor, reason):
+    """终止未完成行：待搬运保留原位，在途标为待核对，待取板滞留交接位。
+
+    已取走的行与 OUT 事实保留。只有设备尚未回报到达的在途物料才把来源位和
+    交接位都标为未知，并生成位置核对待办。
+    """
+    terminated = []
+    for line in job.lines.select_related("slot", "buffer").exclude(status=Job.Status.COMPLETED):
+        if line.status == Job.Status.RUNNING:
+            _mark_in_transit_unknown(job, line, "在途中断")
+        elif line.status == Job.Status.AWAITING_CONFIRMATION:
+            _close_todo(line, Todo.Kind.PICKUP, "terminated", actor)
+        terminated.append({"line_id": str(line.pk), "barcode": line.barcode})
+    picked = job.lines.filter(status=Job.Status.COMPLETED).count()
+    _finish(job, Job.Status.CANCELLED)
+    _audit(
+        job.station,
+        "outbound.terminate",
+        f"{job.pk} 终止 {len(terminated)} 件，已取走 {picked} 件 · {reason}",
+        actor,
+    )
+    job.refresh_from_db()
+    return {"job": _serialize_job(job), "terminated": terminated, "picked": picked}
+
+
+def _outbound_terminate(station, actor, payload):
+    """操作员终止交接，服务端逐件保留最后已知位置。"""
+    job = _job(station, payload, Job.Kind.OUTBOUND)
+    _require_status(job, *ACTIVE)
+    return _terminate_outbound(job, actor, payload.get("reason", ""))
+
+
+def _interrupt_transfer(job, actor, cause):
+    """设备断线、超时或到达校验失败中断搬运：位置不明转人工核对。"""
+    for line in job.lines.select_related("slot", "buffer").exclude(status=Job.Status.COMPLETED):
+        if line.status == Job.Status.RUNNING:
+            _mark_in_transit_unknown(job, line, cause)
+        elif line.status == Job.Status.AWAITING_CONFIRMATION:
+            Slot.objects.filter(pk=line.buffer_id).update(unknown=True)
+            line.buffer.refresh_from_db()
+            _close_todo(line, Todo.Kind.PICKUP, "interrupted", actor)
+            _open_todo(
+                job.station,
+                job,
+                line,
+                Todo.Kind.REVIEW,
+                f"位置核对 {line.barcode} · 最后已知 {line.buffer.code}，{cause}",
+            )
+    _finish(job, Job.Status.FAILED)
+    _audit(job.station, "job.interrupted", f"{job.pk} · {cause}", actor)
+
+
+def _mark_in_transit_unknown(job, line, cause):
+    """在途物料位置不明：来源位与交接位标为待核对，并生成位置核对待办。"""
+    Slot.objects.filter(pk__in=[line.slot_id, line.buffer_id]).update(unknown=True)
+    line.slot.refresh_from_db()
+    line.buffer.refresh_from_db()
+    _open_todo(
+        job.station,
+        job,
+        line,
+        Todo.Kind.REVIEW,
+        f"位置核对 {line.barcode} · 最后已知 {line.slot.code}，{cause}",
+    )
+
+
+def _interrupt_job(job, actor, cause):
+    """按作业类型中断已到期的作业。"""
+    if job.kind == Job.Kind.OUTBOUND:
+        _interrupt_transfer(job, actor, cause)
+    else:
+        _finish(job, Job.Status.FAILED)
+    _alarm(job.station, "JOB_TIMEOUT", "物料作业超时，请检查实际库位。", job)
 
 
 def _scope_slots(station, scope):
@@ -552,18 +750,24 @@ def _stocktake_start(station, actor, payload):
 
 
 def _stocktake_observe(station, actor, payload):
-    """记录一个库位的条码或显式空位观察。"""
+    """记录一个库位的条码、显式空位或读取失败，读失败可在复核阶段重读。"""
     _require_ready(station)
     job = _job(station, payload, Job.Kind.STOCKTAKE)
-    _require_status(job, Job.Status.RUNNING)
     observation = job.observations.filter(slot_id=payload["slot_id"]).first()
     if observation is None:
         raise DomainError("SLOT_OUTSIDE_SCOPE", "此库位不属于当前盘点范围。", 404)
-    observation.observed = payload["barcode"]
+    if job.status == Job.Status.AWAITING_REVIEW:
+        if not (observation.read_failed and not observation.decision):
+            raise DomainError("INVALID_STATE", "仅读取失败的库位可以在复核阶段重读。")
+    else:
+        _require_status(job, Job.Status.RUNNING)
+    read_failed = payload.get("read_failed", False)
+    observation.observed = None if read_failed else payload.get("barcode")
     observation.recorded = True
+    observation.read_failed = read_failed
     observation.observed_at = timezone.now()
-    observation.save(update_fields=["observed", "recorded", "observed_at"])
-    if observation.observed != observation.expected:
+    observation.save(update_fields=["observed", "recorded", "read_failed", "observed_at"])
+    if read_failed or observation.observed != observation.expected:
         station.slots.filter(pk=observation.slot_id).update(unknown=True)
     _audit(station, "stocktake.observe", observation.slot_id, actor)
     return {"job": _serialize_job(job)}
@@ -584,41 +788,171 @@ def _stocktake_submit(station, actor, payload):
     return {"job": _serialize_job(job)}
 
 
+def _stocktake_review(station, actor, payload):
+    """逐行复核差异：按实盘调整或保留账面，未选和失败项保留待后续处理。
+
+    同一批调整先整体检查站内条码唯一，再一起写入并形成一条 ADJUST 事实。
+    重复提交相同决策返回同一结果，不重复审计或投递；全部差异决定后才释放
+    范围预留并形成快照。
+    """
+    job = _job(station, payload, Job.Kind.STOCKTAKE)
+    if job.status != Job.Status.COMPLETED:
+        _require_status(job, Job.Status.AWAITING_REVIEW)
+    observations = {
+        str(row.slot_id): row for row in job.observations.select_related("slot")
+    }
+    reviewed, failed, pending = [], [], {}
+    for item in payload["decisions"]:
+        row = observations.get(str(item["slot_id"]))
+        reason = item.get("reason", "")
+        if row is None:
+            failed.append(
+                {"slot_id": item["slot_id"], "code": "NOT_FOUND", "message": "该库位不在盘点范围内。"}
+            )
+        elif not _is_difference(row):
+            failed.append(
+                {"slot_id": item["slot_id"], "code": "NOT_DIFFERENCE", "message": "该库位不是待复核差异。"}
+            )
+        elif row.decision:
+            if row.decision == item["decision"] and row.reason == reason:
+                reviewed.append(str(row.slot_id))
+            else:
+                failed.append(
+                    {
+                        "slot_id": str(row.slot_id),
+                        "code": "ALREADY_REVIEWED",
+                        "message": f"{row.slot.code} 已复核，不能更改决策。",
+                    }
+                )
+        elif row.read_failed and item["decision"] == "apply":
+            failed.append(
+                {
+                    "slot_id": str(row.slot_id),
+                    "code": "READ_FAILED",
+                    "message": f"{row.slot.code} 读取失败，请重读或按账面保留。",
+                }
+            )
+        else:
+            pending[str(row.slot_id)] = (row, item["decision"], reason)
+    if pending:
+        barcodes = dict(station.slots.values_list("pk", "barcode"))
+        for slot_id, (row, decision, _) in pending.items():
+            if decision == "apply":
+                barcodes[row.slot_id] = row.observed
+        seen = {}
+        for slot_id, barcode in barcodes.items():
+            if barcode is None:
+                continue
+            if barcode in seen:
+                raise DomainError(
+                    "DUPLICATE_BARCODE",
+                    f"条码 {barcode} 会同时出现在多个库位，请把相关库位一并复核。",
+                )
+            seen[barcode] = slot_id
+        changes = []
+        now = timezone.now()
+        applied = []
+        for row, decision, reason in pending.values():
+            before = row.slot.barcode
+            row.decision, row.reason, row.reviewed_at, row.reviewed_by = (
+                decision,
+                reason,
+                now,
+                _actor_name(actor),
+            )
+            row.save(update_fields=["decision", "reason", "reviewed_at", "reviewed_by"])
+            row.slot.unknown = False
+            if decision == "apply" and before != row.observed:
+                applied.append((row, before))
+            else:
+                row.slot.save(update_fields=["unknown"])
+            _audit(
+                station,
+                "stocktake.review",
+                f"{row.slot.code} {_display(before)}→"
+                f"{_display(row.observed if decision == 'apply' else before)}"
+                f" {'按实盘调整' if decision == 'apply' else '保留账面'} · {reason}",
+                actor,
+            )
+            reviewed.append(str(row.slot_id))
+        # 先清空再写入，互换条码时不会触发站内条码唯一约束。
+        for row, _ in applied:
+            row.slot.barcode = None
+            row.slot.save(update_fields=["barcode", "unknown"])
+        for row, before in applied:
+            row.slot.barcode = row.observed
+            row.slot.save(update_fields=["barcode", "unknown"])
+            changes.append({"slot_id": str(row.slot_id), "before": before, "after": row.observed})
+        if changes:
+            _emit(
+                station,
+                job,
+                Outbox.Kind.ADJUST,
+                {"scope": job.scope, "changes": changes, "reason": "stocktake"},
+            )
+        _resolve_position_todos(station, actor)
+    remaining = sum(
+        1 for row in job.observations.all() if _is_difference(row) and not row.decision
+    )
+    if remaining == 0 and job.status != Job.Status.COMPLETED:
+        _finalize_stocktake(job, actor)
+    return {
+        "job": _serialize_job(job),
+        "reviewed": len(reviewed),
+        "failed": failed,
+        "remaining": remaining,
+    }
+
+
+def _finalize_stocktake(job, actor):
+    """释放范围预留；完整且可解释的整站盘点才形成快照。"""
+    slot_ids = [str(pk) for pk in job.observations.values_list("slot_id", flat=True)]
+    explained = job.observations.filter(recorded=True, read_failed=False)
+    for row in explained:
+        if not _is_difference(row):
+            job.station.slots.filter(pk=row.slot_id).update(unknown=False)
+    observations = list(job.observations.all())
+    if job.scope == "all":
+        unknown = job.station.slots.filter(pk__in=slot_ids, unknown=True).exists()
+        if unknown:
+            _audit(job.station, "stocktake.snapshot_skipped", job.pk, actor)
+        else:
+            barcodes = sorted(
+                code
+                for code in job.station.slots.filter(pk__in=slot_ids).values_list(
+                    "barcode", flat=True
+                )
+                if code
+            )
+            _emit(
+                job.station,
+                job,
+                Outbox.Kind.SNAPSHOT,
+                {"barcodes": barcodes},
+                occurred_at=max(row.observed_at for row in observations if row.observed_at),
+            )
+    _finish(job, Job.Status.COMPLETED)
+    _resolve_position_todos(job.station, actor)
+    _audit(job.station, "stocktake.complete", job.pk, actor)
+
+
+def _display(barcode):
+    """审计详情中的空位写法。"""
+    return barcode or "空位"
+
+
 def _stocktake_approve(station, actor, payload):
-    """审核盘点并保存变更后的站点物理视图与事实。"""
+    """兼容整场审核：把全部未决差异按实盘调整。"""
     job = _job(station, payload, Job.Kind.STOCKTAKE)
     _require_status(job, Job.Status.AWAITING_REVIEW)
-    observations = list(job.observations.select_related("slot"))
-    barcodes = [row.observed for row in observations if row.observed is not None]
-    if station.slots.exclude(reserved_by=job).filter(barcode__in=barcodes).exists():
-        raise DomainError("DUPLICATE_BARCODE", "审核时发现有其他库位占用了相同条码。")
-    station.slots.filter(reserved_by=job).update(barcode=None, unknown=False)
-    for row in observations:
-        if row.observed is not None:
-            station.slots.filter(pk=row.slot_id).update(barcode=row.observed)
-    differences = [
-        {"slot_id": str(row.slot_id), "before": row.expected, "after": row.observed}
-        for row in observations
-        if row.expected != row.observed
+    decisions = [
+        {"slot_id": str(row.slot_id), "decision": "apply"}
+        for row in job.observations.all()
+        if _is_difference(row) and not row.decision
     ]
-    if differences:
-        _emit(
-            station,
-            job,
-            Outbox.Kind.ADJUST,
-            {"scope": job.scope, "changes": differences, "reason": "stocktake"},
-        )
-    if job.scope == "all":
-        _emit(
-            station,
-            job,
-            Outbox.Kind.SNAPSHOT,
-            {"barcodes": sorted(barcodes)},
-            occurred_at=max(row.observed_at for row in observations),
-        )
-    _finish(job, Job.Status.COMPLETED)
-    _audit(station, "stocktake.approve", job.pk, actor)
-    return {"job": _serialize_job(job)}
+    return _stocktake_review(
+        station, actor, {"job_id": payload["job_id"], "decisions": decisions}
+    )
 
 
 def _schedule_create(station, actor, payload):
@@ -653,7 +987,10 @@ def _alarm_resolve(station, actor, payload):
         raise DomainError("INVALID_STATE", "此报警已处置。")
     decision = payload["decision"]
     if decision == "terminate" and alarm.job and alarm.job.status in ACTIVE:
-        _finish(alarm.job, Job.Status.CANCELLED)
+        if alarm.job.kind == Job.Kind.OUTBOUND:
+            _terminate_outbound(alarm.job, actor, f"alarm {alarm.code}")
+        else:
+            _finish(alarm.job, Job.Status.CANCELLED)
     alarm.status = "terminated" if decision == "terminate" else "acknowledged"
     alarm.save(update_fields=["status"])
     _audit(station, f"alarm.{decision}", alarm.pk, actor)
@@ -675,11 +1012,16 @@ def _control(station, actor, payload):
         station.status = statuses[command]
         station.save(update_fields=["status"])
         if command == "stop":
-            for job in station.jobs.filter(status__in=ACTIVE).exclude(kind=Job.Kind.STOCKTAKE).exclude(
-                kind__in=(Job.Kind.INBOUND, Job.Kind.RETURN), status=Job.Status.AWAITING_CONFIRMATION,
+            jobs = station.jobs.filter(status__in=ACTIVE).exclude(kind=Job.Kind.STOCKTAKE)
+            for job in jobs.exclude(
+                kind__in=(Job.Kind.INBOUND, Job.Kind.RETURN),
+                status=Job.Status.AWAITING_CONFIRMATION,
             ):
-                _finish(job, Job.Status.CANCELLED)
-                _audit(station, "job.cancel", job.pk, actor)
+                if job.kind == Job.Kind.OUTBOUND:
+                    _terminate_outbound(job, actor, "control.stop")
+                else:
+                    _finish(job, Job.Status.CANCELLED)
+                    _audit(station, "job.cancel", job.pk, actor)
     _audit(station, f"control.{command}", station.slug, actor)
     return {"station": station_summary(station)}
 
@@ -751,11 +1093,19 @@ def _simulator_configure(station, actor, payload):
     }
     if "online" in fields and station.online and not fields["online"]:
         _alarm(station, "STATION_OFFLINE", "模拟设备连接已断开。", severity="high")
-        for job in station.jobs.filter(kind=Job.Kind.OUTBOUND, status=Job.Status.AWAITING_CONFIRMATION):
-            _mark_handoff_unknown(job)
-            _finish(job, Job.Status.FAILED)
-            _alarm(station, "HANDOFF_UNCERTAIN", "交接中设备断线，请盘点相关库位。", job, "high")
-            _audit(station, "job.interrupted", job.pk, actor)
+        interrupted = station.jobs.filter(
+            kind=Job.Kind.OUTBOUND,
+            status__in=(Job.Status.RUNNING, Job.Status.AWAITING_CONFIRMATION),
+        )
+        for job in interrupted:
+            _interrupt_transfer(job, actor, "设备断线")
+            _alarm(
+                station,
+                "HANDOFF_UNCERTAIN",
+                "设备断线时在途或待取板物料位置不明，请盘点相关库位。",
+                job,
+                "high",
+            )
     for name, value in fields.items():
         setattr(station, name, value)
     station.save(update_fields=fields)
@@ -788,11 +1138,13 @@ def _simulator_buffer(station, actor, payload):
 ACTIONS = {
     "outbound.start": _outbound_start,
     "outbound.confirm": _outbound_confirm,
+    "outbound.terminate": _outbound_terminate,
     "job.cancel": _cancel,
     "stocktake.start": _stocktake_start,
     "stocktake.observe": _stocktake_observe,
     "stocktake.submit": _stocktake_submit,
     "stocktake.approve": _stocktake_approve,
+    "stocktake.review": _stocktake_review,
     "schedule.create": _schedule_create,
     "schedule.disable": _schedule_disable,
     "alarm.resolve": _alarm_resolve,
@@ -830,8 +1182,8 @@ def _empty_buffers(station):
     )
 
 
-def _advance_job(job):
-    """应用模拟搬运回报并进入人工确认。"""
+def _dispatch(job):
+    """模拟设备接受命令：预留交接位并把下一件标为在途，等待到达回报。"""
     line = job.lines.filter(status=Job.Status.PENDING).select_related("slot", "buffer").first()
     if line is None:
         return
@@ -844,14 +1196,35 @@ def _advance_job(job):
         buffer = _empty_buffers(job.station).first()
         if buffer is None:
             return
-        _move(line.slot, buffer, line.barcode)
         _reserve(job, buffer)
+        line.buffer = buffer
+    elif job.kind == Job.Kind.RETURN and not line.source_line_id:
+        raise DomainError("RETURN_NOT_FOUND", "退回作业缺少可核实的原出库记录，请重新创建。")
+    line.status = Job.Status.RUNNING
+    line.save(update_fields=["status", "buffer"])
+    _set_job(job, Job.Status.RUNNING)
+    _audit(job.station, "job.dispatched", line.pk)
+
+
+def _complete(job):
+    """应用模拟设备的到达回报：登记位置并进入待取板或待确认。"""
+    line = job.lines.filter(status=Job.Status.RUNNING).select_related("slot", "buffer").first()
+    if line is None:
+        return
+    if job.kind == Job.Kind.OUTBOUND:
+        buffer = line.buffer
+        if (
+            buffer.barcode is not None
+            or buffer.unknown
+            or not buffer.enabled
+            or buffer.reserved_by_id != job.pk
+            or line.slot.barcode != line.barcode
+        ):
+            raise DomainError("SLOT_UNAVAILABLE", "交接位或来源库位已变化，请核对后重试。")
+        _move(line.slot, buffer, line.barcode)
         line.slot.reserved_by = None
         line.slot.save(update_fields=["reserved_by"])
-        line.buffer = buffer
     elif job.kind in (Job.Kind.INBOUND, Job.Kind.RETURN):
-        if job.kind == Job.Kind.RETURN and not line.source_line_id:
-            raise DomainError("RETURN_NOT_FOUND", "退回作业缺少可核实的原出库记录，请重新创建。")
         if any(
             slot.reserved_by_id != job.pk or slot.unknown or not slot.enabled
             for slot in (line.buffer, line.slot)
@@ -861,9 +1234,14 @@ def _advance_job(job):
         # 搬运回报已登记，人工确认不再受设备等待时限影响。
         job.deadline_at = None
         job.save(update_fields=["deadline_at"])
+    line.arrived_at = timezone.now()
     line.status = Job.Status.AWAITING_CONFIRMATION
-    line.save(update_fields=["status", "buffer"])
+    line.save(update_fields=["status", "arrived_at"])
     _set_job(job, Job.Status.AWAITING_CONFIRMATION)
+    if job.kind == Job.Kind.OUTBOUND:
+        _open_todo(
+            job.station, job, line, Todo.Kind.PICKUP, f"取板 {line.barcode} · 缓存 {line.buffer.code}"
+        )
     _audit(job.station, "job.awaiting_confirmation", job.pk)
 
 
@@ -883,28 +1261,32 @@ def _advance_delivery(event, now):
     event.save(update_fields=["attempts", "status", "delivered_at", "next_attempt_at"])
 
 
-def _mark_handoff_unknown(job):
-    """保留已知条码，并将受中断影响的交接位置标记为未知。"""
-    if job.kind != Job.Kind.OUTBOUND:
-        return
-    lines = job.lines.filter(status=Job.Status.AWAITING_CONFIRMATION)
-    job.station.slots.filter(pk__in=lines.values("buffer_id")).update(unknown=True)
-
-
 @transaction.atomic
 def _tick_station(station_id, now):
     """按站点加锁，推进已到期的事务。"""
     station = Station.objects.select_for_update().get(pk=station_id)
     for job in station.jobs.filter(status__in=ACTIVE, deadline_at__lte=now).order_by("deadline_at"):
-        _mark_handoff_unknown(job)
-        _finish(job, Job.Status.FAILED)
-        _alarm(station, "JOB_TIMEOUT", "物料作业超时，请检查实际库位。", job)
+        _interrupt_job(job, None, "作业超时")
         _audit(station, "job.timeout", job.pk)
-    if station.online and station.status == "ready":
-        for job in station.jobs.filter(status=Job.Status.PENDING).order_by("created_at")[:25]:
+    if station.online:
+        # 软暂停和停止派发期间仍登记在途结果，不再派发新命令。
+        running = station.jobs.filter(
+            kind__in=(Job.Kind.OUTBOUND, Job.Kind.INBOUND, Job.Kind.RETURN),
+            status=Job.Status.RUNNING,
+        ).order_by("created_at")
+        for job in running[:25]:
             try:
                 with transaction.atomic():
-                    _advance_job(job)
+                    _complete(job)
+            except DomainError as error:
+                _interrupt_transfer(job, None, error.message)
+                _alarm(station, error.code, error.message, job, severity="high")
+    if station.online and station.status == "ready":
+        pending = station.jobs.filter(status=Job.Status.PENDING).order_by("created_at")
+        for job in pending[:25]:
+            try:
+                with transaction.atomic():
+                    _dispatch(job)
             except DomainError as error:
                 _finish(job, Job.Status.FAILED)
                 _alarm(station, error.code, error.message, job, severity="high")

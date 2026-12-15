@@ -186,6 +186,8 @@ input:disabled, textarea:disabled { background: var(--quiet); }
 .status-online, .status-completed, .status-sent, .status-delivered { background: #eaf0eb; color: #2e5b46; }
 .status-awaiting_confirmation, .status-awaiting_review, .status-open, .status-reserved { background: #f3efe4; color: #6c531e; }
 .status-offline, .status-failed, .status-dead_letter { background: #f6eae7; color: var(--error); }
+.status-running, .status-pickup, .status-review, .status-read_failed { background: #f3efe4; color: #6c531e; }
+.status-cancelled, .status-done { background: #ecece9; color: #514f45; }
 .muted { color: var(--secondary); font-size: 12px; }
 
 .table-scroll { overflow-x: auto; }
@@ -323,6 +325,16 @@ code { overflow-wrap: anywhere; }
 .slot-action-form .notice { display: block; margin: 0; }
 .buffer-actions summary { color: var(--accent-dark); cursor: pointer; }
 .buffer-actions form { margin-top: 10px; }
+.handoff-hint { margin: 0 16px 10px; }
+.termination { align-items: flex-start; }
+.termination-detail { flex: 1 1 100%; display: grid; gap: 6px; }
+.termination-detail label { display: grid; gap: 4px; font-size: 13px; max-width: 320px; }
+.termination-lines { margin: 0; padding-left: 18px; display: grid; gap: 2px; font-size: 13px; }
+.stocktake-progress { margin: 0 16px 10px; }
+.stocktake-filters { align-items: center; }
+.review-reason { display: inline-flex; gap: 6px; align-items: center; }
+.review-reason input { min-width: 120px; max-width: 160px; }
+.stocktake-result > span { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
 
 @media (min-width: 1081px) {
   .storage-layout.has-slot-detail { grid-template-columns: minmax(0, 1fr) 290px; }

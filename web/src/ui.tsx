@@ -18,6 +18,8 @@ const labels: Record<string, string> = {
   sent: '已送达', delivered: '已送达', retry: '待重试', dead_letter: '待补传',
   OUT: '出库', RETURN: '退回', ADJUST: '库存调整', SNAPSHOT: '库存快照',
   missing: '缺失', extra: '多出', mismatch: '不一致', all: '全站',
+  pickup: '取板', review: '位置核对', done: '已处理', read_failed: '读取失败',
+  apply: '按实盘调整', keep: '保留账面', picked: '已取走', interrupted: '已中断', observed: '已核对',
 };
 
 /** 将业务状态显示为中文，保留后端新增状态。 */

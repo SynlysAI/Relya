@@ -1,9 +1,10 @@
 from datetime import timedelta
+from uuid import uuid4
 
 from django.test import TestCase
 from django.utils import timezone
 
-from .models import DeliveryReceipt, Intent, Outbox, Slot, Station
+from .models import DeliveryReceipt, Intent, Outbox, Slot, Station, Todo
 from .services import DomainError, perform, seed_demo, station_state, tick
 
 
@@ -23,6 +24,19 @@ class StationDomainTests(TestCase):
         """执行当前测试工站的操作。"""
         return perform(self.station, None, action, payload)
 
+    def dispatch(self, reference="ORDER-01", *barcodes):
+        """创建出库作业并等待模拟设备把第一件搬到位。"""
+        Intent.objects.create(
+            station=self.station, reference=reference, barcodes=list(barcodes)
+        )
+        job = self.act("outbound.start", reference=reference, barcodes=list(barcodes))["job"]
+        tick()
+        return job
+
+    def arrive(self):
+        """等待模拟设备回报在途物料的到达。"""
+        tick()
+
     def inbound(self, barcode="BOX-001"):
         """完成一件通用物料的模拟入站。"""
         self.act("simulator.buffer", buffer_id=self.buffer.pk, barcode=barcode)
@@ -32,6 +46,7 @@ class StationDomainTests(TestCase):
             slot_id=str(self.storage.pk),
             buffer_id=str(self.buffer.pk),
         )["job"]
+        tick()
         tick()
         return self.act("inbound.confirm", job_id=job["id"])["job"]
 
@@ -62,6 +77,7 @@ class StationDomainTests(TestCase):
         self.assertEqual(self.station.jobs.get().status, "pending")
         self.act("control", command="resume")
         tick()
+        tick()
         self.buffer.refresh_from_db()
         self.storage.refresh_from_db()
         self.assertIsNone(self.buffer.barcode)
@@ -74,15 +90,61 @@ class StationDomainTests(TestCase):
         self.assertFalse(self.station.slots.filter(reserved_by__isnull=False).exists())
         self.assertFalse(self.station.outbox.exists())
 
-    def test_cancelling_handoff_preserves_physical_occupancy(self):
+    def test_terminating_handoff_keeps_board_at_last_known_position(self):
         self.inbound()
-        Intent.objects.create(station=self.station, reference="ORDER-01", barcodes=["BOX-001"])
-        job = self.act("outbound.start", reference="ORDER-01", barcodes=["BOX-001"])["job"]
+        job = self.dispatch("ORDER-01", "BOX-001")
         tick()
-        self.act("job.cancel", job_id=job["id"])
+        todo = self.station.todos.get(kind=Todo.Kind.PICKUP)
+        self.assertEqual(str(todo.line_id), job["lines"][0]["id"])
+        with self.assertRaises(DomainError) as cancel:
+            self.act("job.cancel", job_id=job["id"])
+        self.assertEqual(cancel.exception.code, "INVALID_STATE")
+        terminated = self.act("outbound.terminate", job_id=job["id"], reason="领用取消")
+        line = terminated["job"]["lines"][0]
+        self.assertEqual(line["status"], "cancelled")
+        self.assertEqual(line["last_known"], {"slot_id": str(self.buffer.pk), "code": "B1", "unknown": False})
+        self.assertTrue(line["arrived_at"])
+        todo.refresh_from_db()
+        self.assertEqual((todo.status, todo.decision), ("done", "terminated"))
+        self.assertFalse(self.station.todos.filter(status=Todo.Status.OPEN).exists())
         state = station_state(self.station)
         self.assertEqual(state["slots"][1]["barcode"], "BOX-001")
         self.assertFalse(state["outbox"])
+        self.assertEqual(state["jobs"][0]["status"], "cancelled")
+        self.assertTrue(
+            self.station.audit.filter(action="outbound.terminate", detail__contains="领用取消").exists()
+        )
+
+    def test_dispatch_is_in_transit_until_device_reports_arrival(self):
+        self.inbound()
+        job = self.dispatch("ORDER-01", "BOX-001")
+        line = station_state(self.station)["jobs"][0]["lines"][0]
+        self.assertEqual(line["status"], "running")
+        self.assertEqual(line["buffer_id"], str(self.buffer.pk))
+        self.assertEqual(line["last_known"], {"slot_id": str(self.storage.pk), "code": "A1", "unknown": False})
+        self.assertIsNone(line["arrived_at"])
+        self.storage.refresh_from_db()
+        self.assertEqual(self.storage.barcode, "BOX-001")
+        self.assertEqual(self.station.jobs.get(kind="outbound").status, "running")
+        self.assertFalse(self.station.todos.exists())
+        with self.assertRaises(DomainError):
+            self.act("outbound.confirm", job_id=job["id"], line_id=job["lines"][0]["id"])
+        self.arrive()
+        tick()
+        tick()
+        self.assertEqual(self.station.todos.filter(kind=Todo.Kind.PICKUP).count(), 1)
+        line = station_state(self.station)["jobs"][0]["lines"][0]
+        self.assertEqual(line["status"], "awaiting_confirmation")
+        self.assertEqual(line["last_known"]["slot_id"], str(self.buffer.pk))
+        self.assertTrue(line["arrived_at"])
+        self.assertEqual(self.station.jobs.get(kind="outbound").status, "awaiting_confirmation")
+        confirmed = self.act("outbound.confirm", job_id=job["id"], line_id=job["lines"][0]["id"])
+        self.assertEqual(confirmed["job"]["lines"][0]["last_known"]["slot_id"], str(self.buffer.pk))
+        todo = self.station.todos.get(kind=Todo.Kind.PICKUP)
+        self.assertEqual((todo.status, todo.decision), ("done", "picked"))
+        event = self.station.outbox.get(kind=Outbox.Kind.OUT)
+        self.assertEqual(event.payload["line_id"], job["lines"][0]["id"])
+        self.assertEqual(event.payload["job_id"], job["id"])
 
     def test_denied_outbound_keeps_physical_material_untouched(self):
         self.inbound()
@@ -110,11 +172,13 @@ class StationDomainTests(TestCase):
         ]
         first, second = job["lines"]
         tick()
+        tick()
         self.act("simulator.configure", sink_online=False)
         with self.assertRaises(DomainError):
             self.act("outbound.confirm", job_id=job["id"], line_id=second["id"])
         job = self.act("outbound.confirm", job_id=job["id"], line_id=first["id"])["job"]
         self.assertEqual(job["status"], "pending")
+        tick()
         tick()
         event = self.station.outbox.get()
         self.assertEqual(event.status, Outbox.Status.RETRY)
@@ -166,7 +230,7 @@ class StationDomainTests(TestCase):
             ["BOX-001", "BOX-002"],
         )
 
-    def test_soft_pause_allows_pickup_and_defers_the_next_dispatch(self):
+    def test_soft_pause_registers_in_transit_result_and_defers_next_dispatch(self):
         station = seed_demo()
 
         def act(action, **payload):
@@ -175,7 +239,12 @@ class StationDomainTests(TestCase):
         job = act("outbound.start", reference="OUT-1001", barcodes=["MAT-0001", "MAT-0002"])["job"]
         first, second = job["lines"]
         tick()
+        self.assertEqual(station.jobs.get().status, "running")
         act("control", command="pause")
+        tick()
+        self.assertEqual(station.slots.get(barcode="MAT-0001").kind, Slot.Kind.BUFFER)
+        self.assertEqual(station.jobs.get().status, "awaiting_confirmation")
+        self.assertEqual(station.todos.filter(kind=Todo.Kind.PICKUP, status=Todo.Status.OPEN).count(), 1)
         with self.assertRaises(DomainError) as stopped:
             act("outbound.start", reference="OUT-1001", barcodes=["MAT-0002"])
         self.assertEqual(stopped.exception.code, "STATION_UNAVAILABLE")
@@ -184,9 +253,12 @@ class StationDomainTests(TestCase):
         with self.assertRaises(DomainError):
             act("outbound.confirm", job_id=job["id"], line_id=first["id"])
         tick()
+        self.assertEqual(station.jobs.get().status, "pending")
         self.assertEqual(station.slots.get(barcode="MAT-0002").kind, Slot.Kind.STORAGE)
         self.assertEqual(station.outbox.filter(kind=Outbox.Kind.OUT).count(), 1)
         act("control", command="resume")
+        tick()
+        self.assertEqual(station.slots.get(barcode="MAT-0002").kind, Slot.Kind.STORAGE)
         tick()
         self.assertEqual(station.slots.get(barcode="MAT-0002").kind, Slot.Kind.BUFFER)
         job = act("outbound.confirm", job_id=job["id"], line_id=second["id"])["job"]
@@ -209,10 +281,149 @@ class StationDomainTests(TestCase):
         self.act("stocktake.approve", job_id=str(job.pk))
         self.assertEqual(self.station.outbox.get().kind, Outbox.Kind.ADJUST)
 
+    def test_stocktake_reviews_differences_row_by_row_and_finalizes_once(self):
+        self.inbound()
+        other = Slot.objects.create(
+            station=self.station, code="A2", zone="A", cabinet="A", kind="storage", barcode="BOX-002"
+        )
+        job = self.act("stocktake.start", scope="all")["job"]
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(self.storage.pk), barcode="BOX-009")
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(other.pk), barcode=None)
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(self.buffer.pk), barcode="BOX-003")
+        submitted = self.act("stocktake.submit", job_id=job["id"])["job"]
+        self.assertEqual([row["kind"] for row in submitted["differences"]], ["mismatch", "missing", "extra"])
+        self.assertTrue(all(row["decision"] == "" for row in submitted["differences"]))
+        storage, buffer = str(self.storage.pk), str(self.buffer.pk)
+        unknown = self.act("stocktake.review", job_id=job["id"], decisions=[
+            {"slot_id": str(uuid4()), "decision": "apply", "reason": "复核"},
+        ])
+        self.assertEqual((unknown["reviewed"], unknown["failed"][0]["code"]), (0, "NOT_FOUND"))
+        self.act("control", command="pause")
+        first = self.act("stocktake.review", job_id=job["id"], decisions=[
+            {"slot_id": storage, "decision": "apply", "reason": "实盘确认"},
+        ])
+        self.assertEqual((first["reviewed"], first["failed"], first["remaining"]), (1, [], 2))
+        self.storage.refresh_from_db()
+        self.assertEqual(self.storage.barcode, "BOX-009")
+        self.assertEqual(first["job"]["status"], "awaiting_review")
+        self.assertEqual(first["job"]["differences"][0]["decision"], "apply")
+        self.assertEqual(first["job"]["differences"][0]["reviewed_by"], "system")
+        self.assertEqual(self.station.outbox.get(kind=Outbox.Kind.ADJUST).payload["changes"], [
+            {"slot_id": storage, "before": "BOX-001", "after": "BOX-009"},
+        ])
+        audit = self.station.audit.filter(action="stocktake.review")
+        self.assertEqual(audit.count(), 1)
+        self.assertIn("BOX-001→BOX-009", audit.get().detail)
+        self.assertIn("实盘确认", audit.get().detail)
+        repeated = self.act("stocktake.review", job_id=job["id"], decisions=[
+            {"slot_id": storage, "decision": "apply", "reason": "实盘确认"},
+        ])
+        self.assertEqual((repeated["reviewed"], repeated["remaining"]), (1, 2))
+        self.assertEqual(self.station.audit.filter(action="stocktake.review").count(), 1)
+        self.assertEqual(self.station.outbox.filter(kind=Outbox.Kind.ADJUST).count(), 1)
+        conflict = self.act("stocktake.review", job_id=job["id"], decisions=[
+            {"slot_id": storage, "decision": "keep"},
+            {"slot_id": str(other.pk), "decision": "apply", "reason": "重读确认"},
+            {"slot_id": buffer, "decision": "apply", "reason": "多出物料"},
+        ])
+        self.assertEqual(conflict["reviewed"], 2)
+        self.assertEqual(conflict["remaining"], 0)
+        self.assertEqual(conflict["failed"][0]["code"], "ALREADY_REVIEWED")
+        other.refresh_from_db()
+        self.assertIsNone(other.barcode)
+        self.buffer.refresh_from_db()
+        self.assertEqual(self.buffer.barcode, "BOX-003")
+        self.assertEqual(conflict["job"]["status"], "completed")
+        self.assertFalse(self.station.slots.filter(reserved_by__isnull=False).exists())
+        self.assertEqual(
+            self.station.outbox.get(kind=Outbox.Kind.SNAPSHOT).payload["barcodes"],
+            ["BOX-003", "BOX-009"],
+        )
+        self.assertEqual(self.station.outbox.filter(kind=Outbox.Kind.ADJUST).count(), 2)
+        self.assertEqual(self.station.audit.filter(action="stocktake.review").count(), 3)
+        self.assertEqual(self.station.audit.filter(action="stocktake.complete").count(), 1)
+        again = self.act("stocktake.review", job_id=job["id"], decisions=[
+            {"slot_id": storage, "decision": "apply", "reason": "实盘确认"},
+        ])
+        self.assertEqual((again["reviewed"], again["remaining"], again["job"]["status"]), (1, 0, "completed"))
+        self.assertEqual(self.station.outbox.filter(kind=Outbox.Kind.SNAPSHOT).count(), 1)
+
+    def test_stocktake_rejects_batches_that_would_duplicate_barcodes(self):
+        self.inbound()
+        other = Slot.objects.create(
+            station=self.station, code="A2", zone="A", cabinet="A", kind="storage", barcode="BOX-002"
+        )
+        job = self.act("stocktake.start", scope="all")["job"]
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(self.storage.pk), barcode="BOX-002")
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(other.pk), barcode=None)
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(self.buffer.pk), barcode=None)
+        self.act("stocktake.submit", job_id=job["id"])
+        storage, other_id = str(self.storage.pk), str(other.pk)
+        # A2 的账面仍占用 BOX-002，单独把 A1 改为 BOX-002 会违反站内条码唯一。
+        with self.assertRaises(DomainError) as duplicate:
+            self.act("stocktake.review", job_id=job["id"], decisions=[
+                {"slot_id": storage, "decision": "apply", "reason": "物料在 A1"},
+            ])
+        self.assertEqual(duplicate.exception.code, "DUPLICATE_BARCODE")
+        self.storage.refresh_from_db()
+        self.assertEqual(self.storage.barcode, "BOX-001")
+        count = self.station.jobs.get(kind="stocktake")
+        undecided = [
+            row for row in count.observations.all()
+            if (row.read_failed or row.expected != row.observed) and not row.decision
+        ]
+        self.assertEqual(len(undecided), 2)
+        swapped = self.act("stocktake.review", job_id=job["id"], decisions=[
+            {"slot_id": storage, "decision": "apply", "reason": "物料在 A1"},
+            {"slot_id": other_id, "decision": "apply", "reason": "A2 已空"},
+        ])
+        self.assertEqual((swapped["reviewed"], swapped["remaining"], swapped["job"]["status"]), (2, 0, "completed"))
+        self.storage.refresh_from_db()
+        other.refresh_from_db()
+        self.assertEqual((self.storage.barcode, other.barcode), ("BOX-002", None))
+        row = self.station.jobs.get(kind="stocktake").observations.get(slot=other.pk)
+        self.assertEqual((row.decision, row.reason, row.reviewed_by), ("apply", "A2 已空", "system"))
+        self.assertTrue(row.reviewed_at)
+        self.assertEqual(self.station.outbox.get(kind=Outbox.Kind.SNAPSHOT).payload["barcodes"], ["BOX-002"])
+
+    def test_stocktake_read_failure_can_be_reread_or_kept(self):
+        self.inbound()
+        other = Slot.objects.create(
+            station=self.station, code="A2", zone="A", cabinet="A", kind="storage", barcode="BOX-002"
+        )
+        job = self.act("stocktake.start", scope="all")["job"]
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(self.storage.pk), read_failed=True)
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(other.pk), read_failed=True)
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(self.buffer.pk), barcode=None)
+        self.storage.refresh_from_db()
+        self.assertTrue(self.storage.unknown)
+        self.assertEqual(self.station.jobs.get(kind="stocktake").status, "running")
+        self.act("stocktake.observe", job_id=job["id"], slot_id=str(self.storage.pk), barcode="BOX-001")
+        submitted = self.act("stocktake.submit", job_id=job["id"])["job"]
+        self.assertEqual([row["kind"] for row in submitted["differences"]], ["read_failed"])
+        self.assertEqual(submitted["differences"][0]["slot_id"], str(other.pk))
+        self.assertTrue(submitted["differences"][0]["read_failed"])
+        with self.assertRaises(DomainError):
+            self.act("stocktake.observe", job_id=job["id"], slot_id=str(self.storage.pk), barcode="BOX-009")
+        rejected = self.act("stocktake.review", job_id=job["id"], decisions=[
+            {"slot_id": str(other.pk), "decision": "apply"},
+        ])
+        self.assertEqual(rejected["failed"][0]["code"], "READ_FAILED")
+        reread = self.act("stocktake.observe", job_id=job["id"], slot_id=str(other.pk), barcode="BOX-002")
+        self.assertEqual(reread["job"]["differences"], [])
+        self.assertEqual(reread["job"]["status"], "awaiting_review")
+        other.refresh_from_db()
+        self.assertTrue(other.unknown)
+        kept = self.act("stocktake.review", job_id=job["id"], decisions=[])
+        self.assertEqual((kept["remaining"], kept["job"]["status"]), (0, "completed"))
+        other.refresh_from_db()
+        self.assertEqual((other.barcode, other.unknown), ("BOX-002", False))
+        self.assertEqual(self.station.outbox.get().kind, Outbox.Kind.SNAPSHOT)
+
     def test_return_requires_prior_matching_outbound(self):
         self.inbound()
-        Intent.objects.create(station=self.station, reference="ORDER-01", barcodes=["BOX-001"])
-        job = self.act("outbound.start", reference="ORDER-01", barcodes=["BOX-001"])["job"]
+        job = self.dispatch("ORDER-01", "BOX-001")
+        tick()
         tick()
         source_job_id, source_line_id = job["id"], job["lines"][0]["id"]
         self.act("outbound.confirm", job_id=source_job_id, line_id=source_line_id)
@@ -230,6 +441,7 @@ class StationDomainTests(TestCase):
         job = self.act("return.start", reference="ORDER-01", **coordinates)["job"]
         source = job["lines"][0]["return_source"]
         self.assertEqual((source["job_id"], source["line_id"]), (source_job_id, source_line_id))
+        tick()
         tick()
         self.assertFalse(self.station.outbox.filter(kind=Outbox.Kind.RETURN).exists())
         self.act("return.confirm", job_id=job["id"])
@@ -251,14 +463,21 @@ class StationDomainTests(TestCase):
 
     def test_interrupted_handoff_recovers_through_reviewed_observation(self):
         self.inbound()
-        Intent.objects.create(station=self.station, reference="ORDER-01", barcodes=["BOX-001"])
-        job = self.act("outbound.start", reference="ORDER-01", barcodes=["BOX-001"])["job"]
+        job = self.dispatch("ORDER-01", "BOX-001")
+        tick()
         tick()
         self.act("simulator.configure", online=False)
         state = station_state(self.station)
         self.assertEqual(state["slots"][1]["status"], "unknown")
         self.assertEqual(state["slots"][1]["barcode"], "BOX-001")
         self.assertFalse(state["outbox"])
+        self.assertEqual(state["jobs"][0]["status"], "failed")
+        self.assertEqual(state["jobs"][0]["lines"][0]["status"], "failed")
+        self.assertEqual(state["jobs"][0]["lines"][0]["last_known"]["unknown"], True)
+        self.assertEqual(
+            [todo["kind"] for todo in state["todos"] if todo["status"] == "open"], ["review"]
+        )
+        self.assertEqual(self.station.todos.get(kind=Todo.Kind.PICKUP).decision, "interrupted")
         self.act("simulator.configure", online=True)
         with self.assertRaises(DomainError):
             self.act("outbound.confirm", job_id=job["id"], line_id=job["lines"][0]["id"])
@@ -269,6 +488,93 @@ class StationDomainTests(TestCase):
         self.act("stocktake.submit", job_id=count["id"])
         self.act("stocktake.approve", job_id=count["id"])
         self.assertEqual(station_state(self.station)["slots"][1]["status"], "occupied")
+        review = self.station.todos.get(kind=Todo.Kind.REVIEW)
+        self.assertEqual((review.status, review.decision), ("done", "observed"))
+
+    def test_terminating_in_transit_marks_both_positions_for_review(self):
+        self.inbound()
+        job = self.dispatch("ORDER-01", "BOX-001")
+        terminated = self.act("outbound.terminate", job_id=job["id"])["job"]
+        line = terminated["lines"][0]
+        self.assertEqual(line["status"], "cancelled")
+        self.assertEqual(line["last_known"], {"slot_id": str(self.storage.pk), "code": "A1", "unknown": True})
+        self.assertIsNone(line["arrived_at"])
+        self.storage.refresh_from_db()
+        self.buffer.refresh_from_db()
+        self.assertTrue(self.storage.unknown and self.buffer.unknown)
+        self.assertEqual(self.storage.barcode, "BOX-001")
+        self.assertIsNone(self.buffer.barcode)
+        self.assertFalse(self.station.slots.filter(reserved_by__isnull=False).exists())
+        self.assertFalse(self.station.outbox.exists())
+        self.assertEqual(terminated["status"], "cancelled")
+        self.assertFalse(self.station.todos.filter(kind=Todo.Kind.PICKUP).exists())
+        review = self.station.todos.get(kind=Todo.Kind.REVIEW)
+        self.assertEqual(review.status, Todo.Status.OPEN)
+        with self.assertRaises(DomainError):
+            self.act("outbound.terminate", job_id=job["id"])
+        # 盘点核实：来源位已空，板料停在交接位。两处都核实后待办才关闭。
+        count = self.act("stocktake.start", scope="all")["job"]
+        self.act("stocktake.observe", job_id=count["id"], slot_id=str(self.storage.pk), barcode=None)
+        self.act("stocktake.observe", job_id=count["id"], slot_id=str(self.buffer.pk), barcode="BOX-001")
+        self.act("stocktake.submit", job_id=count["id"])
+        partial = self.act("stocktake.review", job_id=count["id"], decisions=[
+            {"slot_id": str(self.storage.pk), "decision": "apply", "reason": "来源位已空"},
+        ])
+        self.assertEqual((partial["reviewed"], partial["remaining"]), (1, 1))
+        self.storage.refresh_from_db()
+        self.assertEqual((self.storage.barcode, self.storage.unknown), (None, False))
+        review.refresh_from_db()
+        self.assertEqual(review.status, Todo.Status.OPEN)
+        self.act("stocktake.review", job_id=count["id"], decisions=[
+            {"slot_id": str(self.buffer.pk), "decision": "apply", "reason": "板料在交接位"},
+        ])
+        self.buffer.refresh_from_db()
+        self.assertEqual((self.buffer.barcode, self.buffer.unknown), ("BOX-001", False))
+        review.refresh_from_db()
+        self.assertEqual((review.status, review.decision), ("done", "observed"))
+
+    def test_mixed_outbound_termination_keeps_completed_pickup_and_out_fact(self):
+        self.inbound()
+        Slot.objects.create(
+            station=self.station, code="A2", zone="A", cabinet="A", kind="storage", barcode="BOX-002"
+        )
+        job = self.dispatch("ORDER-01", "BOX-001", "BOX-002")
+        first, _ = job["lines"]
+        tick()
+        self.act("outbound.confirm", job_id=job["id"], line_id=first["id"])
+        tick()
+        tick()
+        self.assertEqual(self.station.todos.filter(kind=Todo.Kind.PICKUP, status=Todo.Status.OPEN).count(), 1)
+        terminated = self.act("outbound.terminate", job_id=job["id"], reason="剩余不再领取")
+        lines = terminated["job"]["lines"]
+        self.assertEqual([line["status"] for line in lines], ["completed", "cancelled"])
+        self.assertEqual(lines[1]["last_known"]["slot_id"], str(self.buffer.pk))
+        self.assertEqual(terminated["job"]["status"], "cancelled")
+        self.assertEqual(self.station.outbox.filter(kind=Outbox.Kind.OUT).count(), 1)
+        self.assertEqual(self.station.outbox.get().payload["line_id"], first["id"])
+        self.assertEqual(
+            sorted(self.station.todos.values_list("decision", flat=True)), ["picked", "terminated"]
+        )
+        self.assertFalse(self.station.todos.filter(status=Todo.Status.OPEN).exists())
+        self.buffer.refresh_from_db()
+        self.assertEqual(self.buffer.barcode, "BOX-002")
+
+    def test_device_offline_during_transit_requires_review_and_keeps_no_out(self):
+        self.inbound()
+        self.dispatch("ORDER-01", "BOX-001")
+        self.act("simulator.configure", online=False)
+        state = station_state(self.station)
+        self.assertEqual(state["jobs"][0]["status"], "failed")
+        self.assertEqual(state["jobs"][0]["lines"][0]["last_known"]["unknown"], True)
+        self.assertEqual(state["slots"][0]["status"], "unknown")
+        self.assertEqual(state["slots"][1]["status"], "unknown")
+        self.assertFalse(state["outbox"])
+        self.assertTrue(self.station.alarms.filter(code="HANDOFF_UNCERTAIN", status="open").exists())
+        self.assertEqual(self.station.todos.get().kind, Todo.Kind.REVIEW)
+        self.act("simulator.configure", online=True)
+        tick()
+        self.assertEqual(station_state(self.station)["slots"][0]["barcode"], "BOX-001")
+        self.assertIsNone(self.station.slots.get(pk=self.buffer.pk).barcode)
 
     def test_demo_topology_has_expected_capacity_and_seed_is_repeatable(self):
         station = seed_demo()

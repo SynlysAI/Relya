@@ -48,6 +48,12 @@ export interface ReturnSource {
   slot_code: string;
 }
 
+export interface LastKnown {
+  slot_id: string;
+  code: string;
+  unknown: boolean;
+}
+
 export interface Job {
   id: string;
   kind: JobKind;
@@ -55,13 +61,15 @@ export interface Job {
   reference: string;
   created_at: string;
   scope?: string;
-  observations?: { slot_id: string; code: string; recorded: boolean; barcode: string | null }[];
+  observations?: { slot_id: string; code: string; recorded: boolean; barcode: string | null; read_failed: boolean }[];
   lines: {
     id: string;
     barcode: string | null;
     status: string;
     slot_id: string | null;
     buffer_id: string | null;
+    arrived_at: string | null;
+    last_known: LastKnown;
     return_source: ReturnSource | null;
   }[];
   differences?: {
@@ -70,7 +78,26 @@ export interface Job {
     expected: string | null;
     observed: string | null;
     kind: string;
+    read_failed: boolean;
+    decision: string;
+    reason: string;
+    reviewed_at: string | null;
+    reviewed_by: string;
   }[];
+}
+
+export interface Todo {
+  id: string;
+  kind: string;
+  status: string;
+  message: string;
+  job_id: string;
+  line_id: string;
+  barcode: string | null;
+  decision: string;
+  resolved_by: string;
+  resolved_at: string | null;
+  created_at: string;
 }
 
 export interface StationState {
@@ -79,9 +106,10 @@ export interface StationState {
   jobs: Job[];
   alarms: { id: string; code: string; message: string; severity: string; status: string; created_at: string }[];
   audit: { id: string; action: string; detail: unknown; actor: string; created_at: string }[];
-  outbox: { id: string; kind: string; status: string; attempts: number; occurred_at: string }[];
+  outbox: { id: string; kind: string; status: string; attempts: number; occurred_at: string; job_id: string; line_id: string | null; barcode: string | null }[];
   schedules: { id: string; scope: string; interval_minutes: number; enabled: boolean; next_run_at: string }[];
   intents: { reference: string; barcodes: string[] }[];
+  todos: Todo[];
   simulator?: { online: boolean; sink_online: boolean; authorize: boolean } | null;
 }
 
