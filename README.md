@@ -24,6 +24,32 @@ unset RELYA_DEMO_PASSWORD
 
 使用 `operator` 和刚设置的密码登录。需要后台管理时，可执行 `docker compose exec api python manage.py createsuperuser` 后访问 `/admin/`。
 
+## 功能概览
+
+| 页面 | 可办理的工作 |
+| --- | --- |
+| 站端总览 | 查看库位容量、设备状态、待办和作业进度。按角色执行暂停、恢复、停止派发和初始化。 |
+| 库位与库存 | 在库位图和表格中查位置、占用和条码，核对独立交接缓存，按权限停用或解禁库位。 |
+| 入库与退回 | 扫码并选择交接位和目标库位，收到搬运结果后确认入库或退回。 |
+| 出库 | 筛选领用单与任务，逐件核对条码及来源位，只提交通过预检的条码，随后确认取板或终止交接。 |
+| 盘点 | 发起即时盘点、复核逐位差异，以及查看定时计划的上次触发结果和关联作业。 |
+| 告警与记录 | 处置待办与告警，查询审计和同步回执，按条码追溯作业。 |
+
+## 界面与交互
+
+连接状态条展示设备连通、运行状态、活动作业、同步模式和最后一次成功刷新的时间。站点状态请求失败或超过 10 秒未成功更新时，工作台显示重试入口并暂停写操作。首次加载保留导航与骨架，成功后的短提示不抢焦点。页面切换、状态脉冲和数值变化遵循系统的减少动效设置。
+
+![Relya 站端总览，展示设备控制、库位指标与开放待办](docs/assets/screens/dashboard.png)
+
+<details>
+<summary>库位图与出库候选清单</summary>
+
+![库位图的五类库位状态与所选库位详情](docs/assets/screens/storage.png)
+
+![出库页面按条码显示来源库位、可出库数量和阻断原因](docs/assets/screens/outbound.png)
+
+</details>
+
 ## 使用 Plane 账号
 
 正式工作台可使用 Plane 邮箱和密码登录。先在 Relya 的 `.env` 设置以下变量，再执行 `docker compose up -d --build --wait`。同时确认目标 Plane 实例允许密码登录。
@@ -87,11 +113,13 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-默认开发地址为 `http://127.0.0.1:5173`。Vite 将 API 与后台管理请求代理到 `http://127.0.0.1:8000`，可用 `RELYA_API_TARGET` 指向其他后端。使用 `pnpm preview` 或其他会改写 `Host` 的代理时，把浏览器访问的源地址加入后端的 `DJANGO_CSRF_TRUSTED_ORIGINS`。准备好本机 Redis 后，从 `backend/` 在独立终端运行 `uv run celery -A relya worker -l info --pool=solo` 与 `uv run celery -A relya beat -l info`。对于不同的 Redis 地址，为两个命令设置相同的 `REDIS_URL`。
+开发和预览默认使用 `http://127.0.0.1:5173`，Vite 启用了 `strictPort`。如需另选端口，可运行 `pnpm dev --port 5175`。Vite 将 API 与后台管理请求代理到 `http://127.0.0.1:8000`，可用 `RELYA_API_TARGET` 指向其他后端。代理改写请求的 `Host` 时，把浏览器实际访问的源地址加入后端的 `DJANGO_CSRF_TRUSTED_ORIGINS`，例如 `http://127.0.0.1:5175`。
+
+准备好本机 Redis 后，从 `backend/` 在独立终端运行 `uv run celery -A relya worker -l info --pool=solo` 与 `uv run celery -A relya beat -l info`。对于不同的 Redis 地址，为两个命令设置相同的 `REDIS_URL`。
 
 分别从 `backend/` 和 `web/` 运行 `uv run pytest` 和 `pnpm build` 进行检查。
 
-浏览器端到端测试使用独立的 Compose 演示数据库。测试会变更其中的合成库存。完成演示账号初始化后，在 `web/` 安装 Chromium，并通过 `RELYA_E2E_URL`、`RELYA_DEMO_USER` 和 `RELYA_DEMO_PASSWORD` 指定测试入口及账号，执行 `pnpm test:e2e`。
+浏览器端到端测试使用独立的 Compose 演示数据库。测试会变更其中的合成库存。完成演示账号初始化后，在 `web/` 安装 Chromium，并通过 `RELYA_E2E_URL`、`RELYA_DEMO_USER` 和 `RELYA_DEMO_PASSWORD` 指定测试入口及账号，执行 `pnpm test:e2e`。完整用例所需的查看员、第二站点和库存数据见 [操作台精修验收记录](docs/white-41-ui-polish-acceptance.md#复现方式)。
 
 ```bash
 pnpm exec playwright install chromium
@@ -103,4 +131,5 @@ pnpm exec playwright install chromium
 - [WHITE-41 站端物料作业 PRD](docs/white-41-station-material-prd.md)
 - [站端操作台 UI 与可视化规格](docs/white-41-station-ui-spec.md)
 - [WHITE-41 分阶段开发计划](docs/white-41-development-plan.md)
+- [0.8.0 操作台精修验收记录](docs/white-41-ui-polish-acceptance.md)
 - [MIT 许可证](LICENSE)

@@ -71,6 +71,8 @@ PostgreSQL 31 项、Playwright Chromium 9 项通过。前端生产构建、后�
 
 入库与退回见 [M2 入库与退回验收记录](white-41-m2-intake-acceptance.md)，出库在途终止与盘点逐行复核见 [M2 出库与盘点验收记录](white-41-m2-outbound-stocktake-acceptance.md)，统一待办、告警与条码追溯见 [M2 待办告警与追溯验收记录](white-41-m2-records-todos-acceptance.md)。M2 站端模拟验收完成。M3 的契约取舍见 [M3 契约冻结记录](m3-plane-material-contract.md)，Relya 适配层与契约用例见 [M3 契约层验收记录](white-41-m3-contract-acceptance.md)；DeviceGateway 命令与 SpecLabOS 裁决待协作契约确认后对接。
 
+0.8.0 补齐操作台状态条、数据过期保护、停止确认、出库候选预检与定时盘点最近结果。迁移与合成环境结果见 [操作台精修验收记录](white-41-ui-polish-acceptance.md)。
+
 ## 5. 开发与验收检查
 
 - 后端在 `backend/` 运行 `uv run ruff check .`、`uv run python manage.py makemigrations --check --dry-run`、`uv run python manage.py spectacular --validate --fail-on-warn` 和 `uv run pytest`。数据库锁与并发验证使用 PostgreSQL。
