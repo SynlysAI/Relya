@@ -1,6 +1,6 @@
 import { flexRender, getCoreRowModel, useReactTable, type ColumnDef } from '@tanstack/react-table';
 import { AlertCircle, LoaderCircle } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createContext, useContext } from 'react';
 import type { Action, StationState } from './api';
 
@@ -23,6 +23,7 @@ const labels: Record<string, string> = {
   move: '到达', event: '投递事件', alarm: '告警', todo: '待办', audit: '审计',
   local: '本地记录', simulated: '模拟', plane: 'Plane', issued: '已发放', revoked: '已撤销',
   arrived: '已到达', recorded: '已记录', reviewed: '已复核',
+  started: '已启动', deferred_busy: '遇忙延期',
 };
 
 const todoKindLabels: Record<string, string> = { pickup: '取板', review: '位置核对', stocktake: '盘点复核' };
@@ -58,6 +59,56 @@ export function Section({ title, children, actions }: { title: string; children:
     <div className="section-heading"><h2>{title}</h2>{actions && <div className="actions">{actions}</div>}</div>
     {children}
   </section>;
+}
+
+/** 数值变化时在短时间内滚动到目标值，减少动效偏好下直接显示。 */
+export function AnimatedNumber({ value, className }: { value: number; className?: string }) {
+  const [shown, setShown] = useState(value);
+  const from = useRef(value);
+  useEffect(() => {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || from.current === value) {
+      from.current = value;
+      setShown(value);
+      return;
+    }
+    const start = performance.now();
+    const source = from.current;
+    const delta = value - source;
+    let frame = 0;
+    const step = (now: number) => {
+      const progress = Math.min(1, (now - start) / 450);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      from.current = Math.round(source + delta * eased);
+      setShown(from.current);
+      if (progress < 1) frame = requestAnimationFrame(step);
+    };
+    frame = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(frame);
+  }, [value]);
+  return <span className={className}>{shown}</span>;
+}
+
+/** 空结果提示，区分暂无数据与没有匹配项。 */
+export function EmptyState({ icon: Icon, title, hint, action }: {
+  icon: typeof AlertCircle; title: string; hint?: string; action?: ReactNode;
+}) {
+  return <div className="empty-state">
+    <Icon size={28} strokeWidth={1.6} aria-hidden="true" />
+    <h3>{title}</h3>
+    {hint && <p>{hint}</p>}
+    {action}
+  </div>;
+}
+
+/** 首次加载时保留页面框架的骨架。 */
+export function PageSkeleton() {
+  return <div className="page-skeleton" role="status" aria-label="正在加载站点数据">
+    <span className="skeleton skeleton-heading" />
+    <span className="skeleton skeleton-metrics" />
+    <span className="skeleton skeleton-section" />
+    <span className="skeleton skeleton-section" />
+    <span className="skeleton skeleton-section" />
+  </div>;
 }
 
 export function Notice({ children, error = false }: { children: ReactNode; error?: boolean }) {
@@ -99,7 +150,7 @@ export function DataTable<T>({ data, columns, empty, name }: {
   </div>;
 }
 
-interface Workspace {
+export interface Workspace {
   state: StationState;
   act: Action;
   busy: boolean;

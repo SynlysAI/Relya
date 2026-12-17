@@ -1,8 +1,8 @@
-import { Search, X } from 'lucide-react';
+import { ArchiveX, Search, SearchX, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { stationPage, type Slot } from './api';
-import { label, Notice, PageHeading, Section, Status, time, useWorkspace } from './ui';
+import { EmptyState, label, Notice, PageHeading, Section, Status, time, useWorkspace } from './ui';
 
 const marks: Record<Slot['status'], string> = {
   empty: '空', occupied: '●', reserved: '≋', disabled: '×', unknown: '?',
@@ -174,12 +174,17 @@ export function Storage() {
               <h3 className="slot-view-heading">坐标未配置</h3>
               <SlotTable name="坐标未配置" slots={unmapped} selected={selected?.id} select={select} />
             </>}
-            {!storage.length && <p className="empty-block">没有符合当前条件的库位。</p>}
-          </> : <SlotTable name="正式库位" slots={storage} selected={selected?.id} select={select} />}
+            {!storage.length && (query || zone || device || status
+              ? <EmptyState icon={SearchX} title="没有符合条件的库位" hint="调整或清除筛选后再试。"
+                  action={<button type="button" onClick={() => update({ q: '', zone: '', device: '', status: '' })}>清除筛选</button>} />
+              : <EmptyState icon={ArchiveX} title="暂无库位" hint="站点尚未配置正式库位。" />)}
+          </> : <SlotTable name="正式库位" slots={storage} selected={selected?.id} select={select}
+            empty={storage.length === 0 && (query || zone || device || status) ? '没有符合条件的库位。' : '暂无库位。'} />}
         </Section>}
         {kind !== 'storage' && <Section title="交接缓存" actions={<span className="muted">{buffers.length} 个交接位</span>}>
           {review && buffers.length > 0 && <BufferActions slots={buffers} />}
-          <SlotTable name="交接缓存" slots={buffers} selected={selected?.id} select={select} />
+          <SlotTable name="交接缓存" slots={buffers} selected={selected?.id} select={select}
+            empty={(query || zone || device || status) ? '没有符合条件的交接位。' : '暂无交接位。'} />
         </Section>}
       </div>
       {selected && <SlotDetail key={selected.id} slot={selected} close={close} headingRef={detail} />}
@@ -187,15 +192,15 @@ export function Storage() {
   </div>;
 }
 
-function SlotTable({ name, slots, selected, select }: {
-  name: string; slots: Slot[]; selected?: string; select: (slot: Slot) => void;
+function SlotTable({ name, slots, selected, select, empty = '没有符合当前条件的库位。' }: {
+  name: string; slots: Slot[]; selected?: string; select: (slot: Slot) => void; empty?: string;
 }) {
   const headings = ['库位', '分区', '柜体', '设备', '显示坐标', '状态', '物料条码'];
   return <div className="table-scroll" role="region" tabIndex={0} aria-label={name}>
     <table>
       <thead><tr>{headings.map((heading) => <th key={heading} scope="col">{heading}</th>)}</tr></thead>
       <tbody>{slots.length === 0
-        ? <tr><td colSpan={headings.length} className="table-empty">没有符合当前条件的库位。</td></tr>
+        ? <tr><td colSpan={headings.length} className="table-empty">{empty}</td></tr>
         : slots.map((slot) => <tr key={slot.id}>
           <td><button type="button" className="slot-link" data-slot-focus={slot.id} aria-pressed={selected === slot.id}
             onClick={() => select(slot)}><code>{slot.code}</code></button></td>
