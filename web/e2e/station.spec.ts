@@ -1,16 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 import type { StationState } from '../src/api';
-
-async function signIn(page: Page, username = process.env.RELYA_DEMO_USER || 'operator') {
-  const password = process.env.RELYA_DEMO_PASSWORD;
-  if (!password) throw new Error('Set RELYA_DEMO_PASSWORD and seed the dedicated test station.');
-  await page.goto('/');
-  await page.getByLabel('用户名').fill(username);
-  await page.getByLabel('密码').fill(password);
-  await page.getByLabel('密码').press('Enter');
-  await expect(page.getByRole('heading', { name: '站端总览', exact: true })).toBeVisible();
-}
+import { signIn } from './session';
 
 async function stationState(page: Page): Promise<StationState> {
   const response = await page.request.get('/api/v1/stations/demo/state');
@@ -63,7 +54,19 @@ test('operator stores an item and confirms outbound handoff', async ({ page }) =
   await page.getByRole('link', { name: '出库', exact: true }).click();
   await page.getByLabel('领用单').fill('OUT-1001');
   await page.getByLabel('物料条码').fill('MAT-0001');
+  const outboundUrl = '**/api/v1/stations/demo/actions/outbound.start';
+  let outboundKey = '';
+  await page.route(outboundUrl, async (route) => {
+    expect((await route.fetch()).ok()).toBeTruthy();
+    outboundKey = route.request().headers()['idempotency-key'];
+    await route.abort();
+  }, { times: 1 });
   await page.getByRole('button', { name: '开始出库' }).click();
+  await expect(page.getByRole('alert')).toContainText('无法连接服务');
+  await expect(page.locator('.candidate-reason.blocked')).toBeVisible();
+  const retried = page.waitForRequest(outboundUrl);
+  await page.getByRole('button', { name: '重试出库提交' }).click();
+  expect((await retried).headers()['idempotency-key']).toBe(outboundKey);
   await page.getByRole('button', { name: '确认出库' }).click({ timeout: 12_000 });
   await expect.poll(async () => {
     const response = await page.request.get('/api/v1/stations/demo/state');

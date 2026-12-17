@@ -4,13 +4,27 @@ import { useState } from 'react';
 import { Link } from 'react-router';
 import type { Job, Slot, StationState } from './api';
 import { todoColumns } from './records';
-import { DataTable, label, PageHeading, Section, Status, time, useWorkspace } from './ui';
+import { AnimatedNumber, DataTable, label, PageHeading, Section, Status, time, useWorkspace } from './ui';
+
+/** 作业进度：出入库按行、盘点按已记录观测。 */
+function progress(job: Job): { done: number; total: number } {
+  if (job.kind === 'stocktake' && job.observations) {
+    return { done: job.observations.filter((row) => row.recorded).length, total: job.observations.length };
+  }
+  const lines = job.lines ?? [];
+  return { done: lines.filter((line) => line.status === 'completed').length, total: lines.length };
+}
 
 const jobColumns: ColumnDef<Job, unknown>[] = [
   { header: '操作', accessorKey: 'kind', cell: ({ row }) => label(row.original.kind) },
   { header: '单据', accessorKey: 'reference', cell: ({ row }) => <code>{row.original.reference || '—'}</code> },
+  { id: 'progress', header: '进度', cell: ({ row }) => {
+    const { done, total } = progress(row.original);
+    return <span className="job-progress"><span className="job-progress-bar" aria-hidden="true">
+      <span style={{ transform: `scaleX(${total ? done / total : 0})` }} /></span>{done} / {total}</span>;
+  } },
   { header: '状态', accessorKey: 'status', cell: ({ row }) => <Status value={row.original.status} /> },
-  { header: '创建时间', accessorKey: 'created_at', cell: ({ row }) => time(row.original.created_at) },
+  { header: '最近变更', accessorKey: 'updated_at', cell: ({ row }) => time(row.original.updated_at ?? row.original.created_at) },
 ];
 
 export function Dashboard() {
@@ -20,8 +34,8 @@ export function Dashboard() {
   const buffers = slots.filter((slot) => slot.kind === 'buffer');
   const activeJobs = jobs.filter((job) => ['pending', 'running', 'awaiting_confirmation', 'awaiting_review'].includes(job.status));
   const openAlarms = alarms.filter((alarm) => alarm.status === 'open');
-  const openTodos = todos.filter((todo) => todo.status === 'open').sort((a, b) =>
-    Number(b.kind === 'review') - Number(a.kind === 'review') || a.created_at.localeCompare(b.created_at));
+  // 服务端已按优先级和最早未处理时间排序，前端不再重排。
+  const openTodos = todos.filter((todo) => todo.status === 'open');
   const controls = [
     { name: '初始化', command: 'initialize', icon: Power },
     { name: '暂停', command: 'pause', icon: Pause },
@@ -31,6 +45,11 @@ export function Dashboard() {
     { name: '关灯', command: 'light_off', icon: LightbulbOff },
   ];
   const [stopConfirmation, setStopConfirmation] = useState(false);
+  const allLines = activeJobs.flatMap((job) => job.lines);
+  const undispatched = allLines.filter((line) => line.status === 'pending').length;
+  const inTransitLines = allLines.filter((line) => line.status === 'running').length;
+  const awaitingPickup = activeJobs.filter((job) => job.kind === 'outbound')
+    .flatMap((job) => job.lines).filter((line) => line.status === 'awaiting_confirmation').length;
 
   return <>
     <PageHeading title="站端总览">
@@ -51,12 +70,23 @@ export function Dashboard() {
             if (command === 'stop') setStopConfirmation(true);
             else void act('control', { command });
           }}><Icon size={15} aria-hidden="true" />{name}</button>)}
-        {stopConfirmation && <div className="inline-confirmation">
-          <span>停止当前站端设备？</span>
-          <button type="button" onClick={() => setStopConfirmation(false)}>取消</button>
-          <button type="button" disabled={busy} className="primary" onClick={async () => {
-            if (await act('control', { command: 'stop' })) setStopConfirmation(false);
-          }}>确认停止</button>
+        {stopConfirmation && <div className="confirm-panel" role="group" aria-label="确认停止派发">
+          <h3>停止 {station.name} 的设备派发？</h3>
+          <div className="confirm-stats">
+            <div className="confirm-stat"><span>未派发</span><strong>{undispatched} 件</strong></div>
+            <div className="confirm-stat"><span>在途搬运</span><strong>{inTransitLines} 件</strong></div>
+            <div className="confirm-stat"><span>已到交接位</span><strong>{awaitingPickup} 件</strong></div>
+          </div>
+          <p className="muted">
+            未派发的搬运会取消。在途出库转位置核对，待取物料留在原交接位并关闭待办。
+            尚未到达目标位的入库与退回会取消，已到达的保留待确认。停止后需重新初始化才能恢复派发。
+          </p>
+          <div className="actions">
+            <button type="button" onClick={() => setStopConfirmation(false)}>取消</button>
+            <button type="button" disabled={busy} className="danger" onClick={async () => {
+              if (await act('control', { command: 'stop' })) setStopConfirmation(false);
+            }}>确认停止</button>
+          </div>
         </div>}
       </div>}
       {admin && simulator && <details className="simulator">
@@ -115,7 +145,8 @@ function SlotSummary({ slots, kind, title }: { slots: Slot[]; kind: Slot['kind']
     <dl className="slot-metrics" aria-label={title}>
       {counts.map(({ key, name, count }) => <div key={key}>
         <dt>{name}</dt>
-        <dd><Link aria-label={`${title}${name} ${count}`} to={`storage?kind=${kind}${key ? `&status=${key}` : ''}`}>{count}</Link></dd>
+        <dd><Link aria-label={`${title}${name} ${count}`} to={`storage?kind=${kind}${key ? `&status=${key}` : ''}`}>
+          <AnimatedNumber value={count} /></Link></dd>
       </div>)}
     </dl>
   </Section>;

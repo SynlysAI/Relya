@@ -6,7 +6,7 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from django.db import connection, connections
+from django.db import DatabaseError, connection, connections
 from django.test import Client
 from django.utils import timezone
 
@@ -308,3 +308,28 @@ def test_concurrent_requests_cannot_reserve_same_storage_slot(django_user_model,
     storage.refresh_from_db()
     assert storage.enabled == bool(storage.reserved_by_id)
     assert Job.objects.filter(station=station).count() == int(storage.enabled)
+
+
+@pytest.mark.django_db
+def test_health_reports_version_and_database_check(monkeypatch):
+    """健康检查对外报告版本和数据库分项状态，数据库失败时保持 503。"""
+    from django.conf import settings
+
+    response = Client().get("/api/v1/health")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "ok"
+    assert payload["version"] == settings.RELYA_VERSION
+    assert payload["checks"] == {"database": {"status": "ok"}}
+
+    def broken_cursor():
+        raise DatabaseError("connection refused")
+
+    monkeypatch.setattr(connection, "cursor", broken_cursor)
+    response = Client().get("/api/v1/health")
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "unavailable",
+        "version": settings.RELYA_VERSION,
+        "checks": {"database": {"status": "error"}},
+    }

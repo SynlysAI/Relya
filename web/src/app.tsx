@@ -1,6 +1,6 @@
 import {
-  Archive, ArrowDownToLine, ArrowUpFromLine, Bell, ClipboardList, LayoutDashboard,
-  LogOut, Menu, PanelLeftClose, PanelLeftOpen, RefreshCw, Settings, X,
+  Archive, ArrowDownToLine, ArrowUpFromLine, Bell, ClipboardList, Cloud, CloudOff, Cpu, LayoutDashboard,
+  LogOut, Menu, PanelLeftClose, PanelLeftOpen, RefreshCw, Settings, Warehouse, X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, NavLink, Navigate, Outlet, Route, Routes, useLocation, useNavigate, useOutletContext, useParams } from 'react-router';
@@ -11,8 +11,14 @@ import {
 import { Dashboard } from './inventory';
 import { Records } from './records';
 import { Storage } from './storage';
+import { ToastProvider, useToast } from './toast';
 import { Stocktake, Transfer } from './workflows';
-import { label, Loading, Notice, Status, WorkspaceContext } from './ui';
+import { label, Loading, Notice, PageSkeleton, Status, WorkspaceContext } from './ui';
+
+/** 站点状态轮询间隔与判定数据过期的阈值。 */
+const POLL_MS = 2500;
+const STALE_AFTER_MS = 10_000;
+const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
 const navigation = [
   { url: '', name: '站端总览', icon: LayoutDashboard },
@@ -24,13 +30,22 @@ const navigation = [
 ];
 
 export function App() {
+  return <ToastProvider><Workbench /></ToastProvider>;
+}
+
+function Workbench() {
   const [session, setSession] = useState<Session | null>(null);
   const [sessionError, setSessionError] = useState('');
   const [loginError, setLoginError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [version, setVersion] = useState('');
   const navigate = useNavigate();
   const planeLogin = session?.login_mode === 'plane';
   const identityField = planeLogin ? 'email' : 'username';
+
+  useEffect(() => {
+    request<{ version?: string }>(`${api}/health`).then((health) => setVersion(health.version ?? '')).catch(() => undefined);
+  }, []);
 
   const loadSession = useCallback(async () => {
     setSessionError('');
@@ -55,7 +70,10 @@ export function App() {
       if (result.authenticated) setSession(result);
       else setLoginError('登录失败，请检查账号和密码。');
     } catch (error) {
-      setLoginError(errorMessage(error));
+      // Django 的 CSRF 校验失败返回 HTML 而非 JSON，不应提示为权限不足。
+      setLoginError(error instanceof RequestError && error.status === 403 && !error.code
+        ? '安全校验失败，请刷新页面后重试。'
+        : errorMessage(error));
     } finally {
       setLoading(false);
     }
@@ -87,13 +105,16 @@ export function App() {
                 <label>{planeLogin ? 'Plane 密码' : '密码'}<input name="password" type="password"
                   autoComplete="current-password" required /></label>
                 {loginError && <Notice error>{loginError}</Notice>}
-                <button className="primary" disabled={loading}>{loading ? '正在登录…' : '登录'}</button>
+                <button className="primary" disabled={loading}>{loading
+                  ? <span className="loading inline" role="status"><RefreshCw size={15} aria-hidden="true" />正在登录…</span>
+                  : '登录'}</button>
               </form>}
+        <div className="sign-in-footer"><span>Relya 站端物料管理</span><span>{version ? `v${version}` : ''}</span></div>
       </div>
     </main>;
   }
 
-  return <StationApp session={session} signOut={signOut} sessionEnded={sessionEnded} />;
+  return <StationApp session={session} signOut={signOut} sessionEnded={sessionEnded} version={version} />;
 }
 
 function Brand({ mark = false, decorative = false }: { mark?: boolean; decorative?: boolean }) {
@@ -102,7 +123,9 @@ function Brand({ mark = false, decorative = false }: { mark?: boolean; decorativ
     width={mark ? 361 : 1322} height={275} />;
 }
 
-function StationApp({ session, signOut, sessionEnded }: { session: Session; signOut: () => Promise<void>; sessionEnded: () => void }) {
+function StationApp({ session, signOut, sessionEnded, version }: {
+  session: Session; signOut: () => Promise<void>; sessionEnded: () => void; version: string;
+}) {
   const [stations, setStations] = useState<Station[]>();
   const [error, setError] = useState('');
   const sessionEndedRef = useRef(sessionEnded);
@@ -120,7 +143,7 @@ function StationApp({ session, signOut, sessionEnded }: { session: Session; sign
   useEffect(() => { void loadStations(); }, [loadStations]);
 
   return <Routes>
-    <Route element={<Shell stations={stations} session={session} signOut={signOut} />}>
+    <Route element={<Shell stations={stations} session={session} signOut={signOut} version={version} />}>
       <Route index element={error
         ? <><Notice error>{error}</Notice><button onClick={() => void loadStations()}>重试</button></>
         : !stations ? <Loading />
@@ -141,7 +164,9 @@ function StationApp({ session, signOut, sessionEnded }: { session: Session; sign
   </Routes>;
 }
 
-function Shell({ stations, session, signOut }: { stations?: Station[]; session: Session; signOut: () => Promise<void> }) {
+function Shell({ stations, session, signOut, version }: {
+  stations?: Station[]; session: Session; signOut: () => Promise<void>; version: string;
+}) {
   const location = useLocation();
   const navigate = useNavigate();
   const active = stations?.find((station) => location.pathname.split('/')[2] === encodeURIComponent(station.id));
@@ -185,6 +210,7 @@ function Shell({ stations, session, signOut }: { stations?: Station[]; session: 
       {session.is_staff && <a className="admin-link" href="/admin/" aria-label="管理后台" title="管理后台">
         <Settings size={17} aria-hidden="true" /><span>管理后台</span>
       </a>}
+      {version && <div className="sidebar-footer" title={`Relya ${version}`}>Relya {version}</div>}
     </aside>
     <div className="work-area">
       <header className="topbar">
@@ -202,8 +228,10 @@ function Shell({ stations, session, signOut }: { stations?: Station[]; session: 
           </>}
         </div>
         <div className="account">
-          {activePath && <Link className="pending-link" to={`${activePath}/records`} aria-label={`待办 ${pending}`}>待办 {pending}</Link>}
+          {activePath && <Link className="pending-link" to={`${activePath}/records`} aria-label={`待办 ${pending}`}
+            data-pending={pending > 0 ? 'true' : 'false'}>待办 {pending}</Link>}
           <span className="account-name">{session.display_name || session.username}</span>
+          <span className="avatar" aria-hidden="true">{(session.display_name || session.username || '?').slice(0, 1).toUpperCase()}</span>
           <button type="button" className="icon-button" onClick={() => void logout()} aria-label="退出登录" title="退出登录"><LogOut size={17} /></button>
         </div>
       </header>
@@ -225,32 +253,44 @@ function StationBoundary({ stations, sessionEnded }: { stations: Station[]; sess
 
 function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () => void }) {
   const { setPending } = useOutletContext<{ setPending: (count: number) => void }>();
+  const { pathname } = useLocation();
+  const toast = useToast();
   const [state, setState] = useState<StationState>();
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState<number>();
+  const [now, setNow] = useState(Date.now);
+  const [visible, setVisible] = useState(() => document.visibilityState !== 'hidden');
   const openTodos = state?.todos.filter((todo) => todo.status === 'open').length ?? 0;
   const inFlight = useRef(false);
   const retryKeys = useRef(new Map<string, string>());
-  const generation = useRef(0);
+  const refreshRequest = useRef<AbortController>(undefined);
   const active = useRef(false);
   const sessionEndedRef = useRef(sessionEnded);
   sessionEndedRef.current = sessionEnded;
   const path = stationPath(id);
 
   const refresh = useCallback(async () => {
-    const expected = ++generation.current;
+    refreshRequest.current?.abort();
+    const controller = new AbortController();
+    refreshRequest.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), STALE_AFTER_MS);
     try {
-      const updated = await request<StationState>(`${path}/state`);
-      if (expected === generation.current) {
+      const updated = await request<StationState>(`${path}/state`, { signal: controller.signal });
+      if (refreshRequest.current === controller) {
         setState(updated);
         setLoadError('');
+        setUpdatedAt(Date.now());
       }
     } catch (error) {
-      if (expected === generation.current) {
+      if (refreshRequest.current === controller) {
         if (isSessionExpired(error)) sessionEndedRef.current();
         else setLoadError(errorMessage(error));
       }
+    } finally {
+      window.clearTimeout(timeout);
+      if (refreshRequest.current === controller) refreshRequest.current = undefined;
     }
   }, [path]);
 
@@ -262,17 +302,37 @@ function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () =
     active.current = true;
     void refresh();
     const timer = window.setInterval(() => {
-      if (!inFlight.current && !document.hidden) void refresh();
-    }, 2500);
+      if (!refreshRequest.current && !inFlight.current && !document.hidden) void refresh();
+    }, POLL_MS);
+    // 切回页面时用实际时间判断旧数据是否过期，成功回包后再记录更新时间。
+    const onVisibility = () => {
+      const shown = document.visibilityState !== 'hidden';
+      setVisible(shown);
+      if (shown) {
+        setNow(Date.now());
+        void refresh();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       active.current = false;
       window.clearInterval(timer);
-      generation.current++;
+      document.removeEventListener('visibilitychange', onVisibility);
+      refreshRequest.current?.abort();
+      refreshRequest.current = undefined;
     };
   }, [refresh]);
 
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setNow(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const stale = visible && (!!loadError || updatedAt === undefined || now - updatedAt >= STALE_AFTER_MS);
+
   async function act<T>(name: string, payload: Record<string, unknown>, feedback?: ActionFeedback<T>) {
-    if (inFlight.current) return false;
+    if (inFlight.current || loadError || updatedAt === undefined || Date.now() - updatedAt >= STALE_AFTER_MS) return false;
     inFlight.current = true;
     setActionError('');
     setBusy(true);
@@ -292,6 +352,10 @@ function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () =
       await refresh();
       if (!active.current) return false;
       feedback?.onSuccess?.(result);
+      const note = ACTION_NOTES[name];
+      if (note && !feedback?.onSuccess) {
+        toast(typeof note === 'function' ? note(payload) : note);
+      }
       return true;
     } catch (error) {
       if (!active.current) return false;
@@ -300,7 +364,7 @@ function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () =
       }
       if (isSessionExpired(error)) sessionEndedRef.current();
       else {
-        if (feedback?.onError) feedback.onError(errorMessage(error));
+        if (feedback?.onError) feedback.onError(errorMessage(error), error);
         else setActionError(errorMessage(error));
         void refresh();
       }
@@ -311,25 +375,85 @@ function StationWorkspace({ id, sessionEnded }: { id: string; sessionEnded: () =
     }
   }
 
-  if (!state && !loadError) return <Loading />;
-  const role = state?.station.role;
+  if (!state) return loadError
+    ? <Notice error>{loadError}<button type="button" onClick={() => void refresh()}>重试</button></Notice>
+    : <PageSkeleton />;
+  const role = state.station.role;
   return <>
-    {loadError && <Notice error>{loadError}<button type="button" onClick={() => void refresh()}>重试</button></Notice>}
-    {state && <WorkspaceContext.Provider value={{
-      state, act, busy: busy || !!loadError,
+    <ConnectionStrip state={state} updatedAt={updatedAt} stale={stale} loadError={loadError} refresh={refresh} />
+    <WorkspaceContext.Provider value={{
+      state, act, busy: busy || stale,
       operate: role === 'operator' || role === 'reviewer' || role === 'admin',
       review: role === 'reviewer' || role === 'admin',
       admin: role === 'admin',
     }}>
-      <div className="scope-line">
-        <span><Status value={state.station.online ? 'online' : 'offline'} />{role && label(role)}</span>
-        <button type="button" className="icon-button" title="刷新站点" aria-label="刷新站点"
-          onMouseDown={(event) => { if (event.button === 0) event.preventDefault(); }} onClick={() => void refresh()}>
-          <RefreshCw size={16} />
-        </button>
-      </div>
       {actionError && <Notice error>{actionError}</Notice>}
-      <Outlet />
-    </WorkspaceContext.Provider>}
+      <div className="page" key={pathname}><Outlet /></div>
+    </WorkspaceContext.Provider>
   </>;
+}
+
+/** 没有内联反馈的动作在成功后给出一条简短提示。 */
+const ACTION_NOTES: Record<string, string | ((payload: Record<string, unknown>) => string)> = {
+  control: (payload) => {
+    const command = typeof payload.command === 'string' ? payload.command : '';
+    const names: Record<string, string> = {
+      initialize: '设备已初始化', pause: '已暂停派发', resume: '已恢复派发', stop: '已停止派发',
+      light_on: '照明已开启', light_off: '照明已关闭',
+    };
+    return names[command] ?? '控制指令已下发';
+  },
+  'alarm.resolve': '告警已处置。', 'schedule.create': '盘点计划已创建。', 'schedule.disable': '盘点计划已停用。',
+  'outbox.retry': '已重新排队补传。', 'job.cancel': '任务已取消。', 'stocktake.approve': '盘点已确认。',
+};
+
+function ConnectionStrip({ state, updatedAt, stale, loadError, refresh }: {
+  state: StationState; updatedAt?: number; stale: boolean; loadError: string; refresh: () => Promise<void>;
+}) {
+  const station = state.station;
+  const activeJobs = state.jobs.filter((job) => ['pending', 'running', 'awaiting_confirmation', 'awaiting_review'].includes(job.status));
+  const inTransit = activeJobs.some((job) => job.lines.some((line) => line.status === 'running'));
+  const upstream = state.material_sink === 'plane' ? 'Plane' : '模拟';
+  const sinkOffline = state.simulator ? !state.simulator.sink_online : false;
+  const role = station.role;
+  const updated = updatedAt ? clock.format(new Date(updatedAt)) : '—';
+  const seconds = updatedAt ? Math.max(0, Math.round((Date.now() - updatedAt) / 1000)) : 0;
+  if (stale) {
+    return <div className="stale-banner" data-level={loadError ? 'error' : 'warning'} role={loadError ? 'alert' : 'status'}>
+      <span>{loadError ? `无法更新站点数据：${loadError}` : '站点数据可能已过期。'}
+        {updatedAt && <> 最后更新 <time>{updated}</time>。写操作已暂停。</>}
+      </span>
+      <button type="button" onClick={() => void refresh()}><RefreshCw size={14} aria-hidden="true" />重试</button>
+    </div>;
+  }
+  return <div className="scope-line">
+    <span className="scope-chips">
+      <Status value={station.online ? 'online' : 'offline'} />
+      <span className={`scope-chip${station.status === 'paused' || station.status === 'stopped' ? ' scope-chip-warn' : ''}`}>
+        <Cpu size={13} aria-hidden="true" /><strong>{statusText(station.status)}</strong>
+        {station.status === 'paused' && inTransit && <span className="muted">等待当前任务结果</span>}
+      </span>
+      {activeJobs.length > 0 && <span className="scope-chip"><Warehouse size={13} aria-hidden="true" />
+        <strong>{label(activeJobs[0].kind)}</strong>{activeJobs.length > 1 ? ` 等 ${activeJobs.length} 项` : ''}进行中</span>}
+      <span className={`scope-chip${sinkOffline ? ' scope-chip-warn' : ''}`}>
+        {sinkOffline ? <CloudOff size={13} aria-hidden="true" /> : <Cloud size={13} aria-hidden="true" />}
+        同步 <strong>{upstream}</strong>{sinkOffline && ' · 离线'}
+      </span>
+      {role && <span className="scope-chip">{label(role)}</span>}
+    </span>
+    <span className="scope-updated">
+      最近更新 <time>{updated}</time>
+      <span className="muted">{updatedAt ? `${seconds} 秒前` : ''}</span>
+      <button type="button" className="icon-button compact" title="刷新站点" aria-label="刷新站点"
+        onMouseDown={(event) => { if (event.button === 0) event.preventDefault(); }} onClick={() => void refresh()}>
+        <RefreshCw size={15} />
+      </button>
+    </span>
+  </div>;
+}
+
+function statusText(status: string): string {
+  if (status === 'paused') return '已暂停派发';
+  if (status === 'stopped') return '已停止';
+  return label(status);
 }

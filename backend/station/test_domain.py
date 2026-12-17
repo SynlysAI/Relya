@@ -4,7 +4,17 @@ from uuid import uuid4
 from django.test import TestCase
 from django.utils import timezone
 
-from .models import Alarm, DeliveryReceipt, Intent, Job, Outbox, Slot, Station, Todo
+from .models import (
+    Alarm,
+    DeliveryReceipt,
+    Intent,
+    Job,
+    Observation,
+    Outbox,
+    Slot,
+    Station,
+    Todo,
+)
 from .services import DomainError, perform, records, seed_demo, station_state, tick, trace
 
 
@@ -280,6 +290,121 @@ class StationDomainTests(TestCase):
         self.act("stocktake.submit", job_id=str(job.pk))
         self.act("stocktake.approve", job_id=str(job.pk))
         self.assertEqual(self.station.outbox.get().kind, Outbox.Kind.ADJUST)
+
+    def due(self, schedule):
+        """把计划标记为已到期。"""
+        self.station.schedules.filter(pk=schedule["id"]).update(
+            next_run_at=timezone.now() - timedelta(seconds=1)
+        )
+
+    def test_scheduled_count_records_started_result_and_links_the_job(self):
+        """定时盘点到期启动后记录 started，并关联生成的作业。"""
+        schedule = self.act("schedule.create", scope="all", interval_minutes=5)["schedule"]
+        self.due(schedule)
+        tick()
+        state = station_state(self.station)
+        row = state["schedules"][0]
+        self.assertEqual(row["last_result"], "started")
+        self.assertIsNotNone(row["last_attempt_at"])
+        job = self.station.jobs.get()
+        self.assertEqual(row["last_job_id"], str(job.pk))
+        self.assertEqual(row["last_detail"], "")
+
+    def test_scheduled_count_records_failure_when_its_scope_no_longer_exists(self):
+        """盘点范围消失后记录一次失败、原因和下一次运行时间。"""
+        schedule = self.act("schedule.create", scope="A", interval_minutes=5)["schedule"]
+        self.due(schedule)
+        self.storage.delete()
+        tick()
+        row = self.station.schedules.get(pk=schedule["id"])
+        self.assertEqual(row.last_result, "failed")
+        self.assertIn("没有库位", row.last_detail)
+        self.assertIsNone(row.last_job_id)
+        self.assertEqual(row.next_run_at, row.last_attempt_at + timedelta(minutes=5))
+        self.assertTrue(self.station.alarms.filter(code="INVALID_SCOPE").exists())
+
+    def test_schedule_job_remains_visible_after_the_history_window(self):
+        """计划指向的旧盘点作业在最近 100 条历史之外仍可定位。"""
+        job = self.station.jobs.create(kind=Job.Kind.STOCKTAKE, status=Job.Status.COMPLETED)
+        self.station.schedules.create(
+            scope="A", interval_minutes=5, next_run_at=timezone.now(), last_job=job
+        )
+        Job.objects.bulk_create(
+            [
+                Job(station=self.station, kind=Job.Kind.INBOUND, status=Job.Status.COMPLETED)
+                for _ in range(101)
+            ]
+        )
+        jobs = station_state(self.station)["jobs"]
+        self.assertEqual(len(jobs), 101)
+        self.assertEqual(jobs[-1]["id"], str(job.pk))
+
+    def test_scheduled_count_defers_once_while_scope_is_busy_and_retries_next_tick(self):
+        """范围内有活动作业时记录 deferred_busy，审计只写一次，并在空闲后继续启动。"""
+        schedule = self.act("schedule.create", scope="A", interval_minutes=5)["schedule"]
+        self.due(schedule)
+        due_at = self.station.schedules.get(pk=schedule["id"]).next_run_at
+        # 用一条待派发的入库作业占用范围 A 的预留位。
+        self.storage.reserved_by = Job.objects.create(
+            station=self.station, kind=Job.Kind.INBOUND, status=Job.Status.PENDING
+        )
+        self.storage.save(update_fields=["reserved_by"])
+        tick()
+        row = station_state(self.station)["schedules"][0]
+        self.assertEqual(row["last_result"], "deferred_busy")
+        self.assertIsNotNone(row["last_attempt_at"])
+        self.assertEqual(row["next_run_at"], due_at.isoformat())
+        self.assertEqual(
+            self.station.audit.filter(action="schedule.deferred").count(), 1
+        )
+        # 延期不推进 next_run_at，下一周期继续尝试；再次延期不重复写审计。
+        tick()
+        self.assertEqual(
+            self.station.audit.filter(action="schedule.deferred").count(), 1
+        )
+        Slot.objects.filter(pk=self.storage.pk).update(reserved_by=None)
+        tick()
+        row = station_state(self.station)["schedules"][0]
+        self.assertEqual(row["last_result"], "started")
+        self.assertIsNotNone(row["last_job_id"])
+
+    def test_scheduled_count_waits_while_station_is_paused_and_starts_after_resume(self):
+        """站点暂停期间不触发盘点也不写失败记录，恢复后下一次 tick 立即启动。"""
+        schedule = self.act("schedule.create", scope="all", interval_minutes=5)["schedule"]
+        self.due(schedule)
+        Station.objects.filter(pk=self.station.pk).update(status="paused")
+        tick()
+        row = station_state(self.station)["schedules"][0]
+        self.assertEqual((row["last_result"], row["last_attempt_at"]), ("", None))
+        self.assertFalse(self.station.jobs.exists())
+        Station.objects.filter(pk=self.station.pk).update(status="ready")
+        tick()
+        row = station_state(self.station)["schedules"][0]
+        self.assertEqual(row["last_result"], "started")
+        self.assertIsNotNone(row["last_job_id"])
+
+    def test_job_projection_reports_latest_change_across_lines_and_reviews(self):
+        """最近变更取创建、设备到达、观测与复核中最晚的时间。"""
+        job = self.inbound()["id"]
+        self.act("stocktake.start", scope="all")
+        count = self.station.jobs.get(kind=Job.Kind.STOCKTAKE)
+        self.act(
+            "stocktake.observe",
+            job_id=str(count.pk),
+            slot_id=str(self.storage.pk),
+            barcode="BOX-001",
+        )
+        Observation.objects.filter(job=count).update(
+            observed_at=timezone.now() + timedelta(minutes=5)
+        )
+        state = station_state(self.station)
+        inbound = next(row for row in state["jobs"] if row["id"] == job)
+        stocktake = next(row for row in state["jobs"] if row["id"] == str(count.pk))
+        self.assertGreaterEqual(stocktake["updated_at"], inbound["updated_at"])
+        self.assertEqual(
+            stocktake["updated_at"],
+            Observation.objects.get(job=count, slot=self.storage).observed_at.isoformat(),
+        )
 
     def test_stocktake_reviews_differences_row_by_row_and_finalizes_once(self):
         self.inbound()

@@ -36,13 +36,17 @@ from .plane_auth import PlaneLoginError, authenticate_plane, resolve_plane_ident
 
 @require_safe
 def health(request):
-    """Report whether the API can read its database."""
+    """Report the release version and whether the API can read its database."""
+    payload = {"status": "ok", "version": settings.RELYA_VERSION}
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT 1")
     except DatabaseError:
-        return JsonResponse({"status": "unavailable"}, status=503)
-    return JsonResponse({"status": "ok"})
+        payload["status"] = "unavailable"
+        payload["checks"] = {"database": {"status": "error"}}
+        return JsonResponse(payload, status=503)
+    payload["checks"] = {"database": {"status": "ok"}}
+    return JsonResponse(payload)
 
 
 @never_cache

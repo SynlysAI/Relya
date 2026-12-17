@@ -1,6 +1,7 @@
 import type { ColumnDef } from '@tanstack/react-table';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { errorMessage, request, stationPath, type Job, type ReturnSource, type Slot, type StationState } from './api';
+import { useSearchParams } from 'react-router';
+import { errorMessage, request, RequestError, stationPath, type Job, type ReturnSource, type Slot, type StationState } from './api';
 import { DataTable, label, Notice, PageHeading, Section, Status, time, useWorkspace } from './ui';
 
 const canCancel = ['pending', 'awaiting_confirmation', 'running', 'awaiting_review'];
@@ -9,6 +10,15 @@ const canCancel = ['pending', 'awaiting_confirmation', 'running', 'awaiting_revi
 function read(form: FormData, name: string): string {
   return String(form.get(name) ?? '').trim();
 }
+
+type JobFilter = '' | 'active' | 'completed' | 'closed';
+const jobFilters: [JobFilter, string][] = [['', '全部'], ['active', '进行中'], ['completed', '已完成'], ['closed', '已终止']];
+const jobFilter = (jobs: Job[], filter: JobFilter) => jobs.filter((job) => {
+  if (filter === 'active') return ['pending', 'running', 'awaiting_confirmation', 'awaiting_review'].includes(job.status);
+  if (filter === 'completed') return job.status === 'completed';
+  if (filter === 'closed') return ['cancelled', 'failed'].includes(job.status);
+  return true;
+});
 
 function SlotOptions({ slots, placeholder = '请选择库位' }: { slots: Slot[]; placeholder?: string }) {
   return <><option value="">{placeholder}</option>
@@ -25,7 +35,7 @@ function CancelJob({ job }: { job: Job }) {
   if (!confirm) return <button type="button" className="compact" disabled={busy} onClick={() => setConfirm(true)}>取消任务</button>;
   return <div className="actions">
     <button type="button" className="compact" onClick={() => setConfirm(false)}>保留任务</button>
-    <button type="button" className="compact" disabled={busy} onClick={async () => {
+    <button type="button" className="compact danger" disabled={busy} onClick={async () => {
       if (await act('job.cancel', { job_id: job.id })) setConfirm(false);
     }}>确认取消</button>
   </div>;
@@ -37,6 +47,7 @@ export function Transfer({ mode }: { mode: 'inbound' | 'outbound' }) {
 
 function Receive() {
   const [returning, setReturning] = useState(false);
+  const [filter, setFilter] = useState<JobFilter>('');
   const { state, operate, act, busy } = useWorkspace();
   const kind = returning ? 'return' : 'inbound';
   const title = label(kind);
@@ -49,7 +60,7 @@ function Receive() {
   const [submitted, setSubmitted] = useState<Job>();
   const [feedback, setFeedback] = useState('');
   const [failure, setFailure] = useState('');
-  const jobs = state.jobs.filter((job) => job.kind === kind);
+  const jobs = jobFilter(state.jobs.filter((job) => job.kind === kind), filter);
   const current = submitted?.status === 'completed'
     ? submitted
     : state.jobs.find((job) => job.id === submitted?.id) ?? submitted;
@@ -182,8 +193,11 @@ function Receive() {
       </div>}
       {feedback && <div className="receipt-feedback"><Notice>{feedback}</Notice></div>}
     </Section>}
-    <Section title={`${title}任务`}>
-      <TransferJobs jobs={jobs} confirmReceipt={confirm} />
+    <Section title={`${title}任务`} actions={<div className="segment" role="group" aria-label="任务筛选">
+      {jobFilters.map(([key, name]) => <button key={key} type="button" aria-pressed={filter === key}
+        onClick={() => setFilter(key)}>{name}</button>)}
+    </div>}>
+      <TransferJobs jobs={jobs} confirmReceipt={confirm} empty={filter ? '没有符合条件的任务。' : '暂无任务。'} />
     </Section>
   </>;
 }
@@ -234,7 +248,7 @@ function TerminateHandoff({ job, onTerminated }: { job: Job; onTerminated: (mess
       <label>终止原因<input name="reason" maxLength={120} value={reason} onChange={(event) => setReason(event.target.value)} /></label>
     </div>
     <button type="button" onClick={() => setConfirm(false)}>保留任务</button>
-    <button type="button" className="primary" disabled={busy} onClick={async () => {
+    <button type="button" className="danger" disabled={busy} onClick={async () => {
       const result = await act<{ terminated: unknown[]; picked: number }>('outbound.terminate', {
         job_id: job.id, reason: reason.trim(),
       });
@@ -247,54 +261,128 @@ function TerminateHandoff({ job, onTerminated }: { job: Job; onTerminated: (mess
   </div>;
 }
 
+/** 单件候选的站内可出库性预检；最终以服务端校验为准。 */
+interface Candidate { barcode: string; slot?: Slot; reason?: string }
+
+/** 按当前领用单及来源库位核对去重后的条码。 */
+function evaluate(barcodes: string[], authorized: string[], slots: Slot[]): Candidate[] {
+  const byBarcode = new Map(slots.filter((slot) => slot.kind === 'storage' && slot.barcode)
+    .map((slot) => [slot.barcode, slot]));
+  const intended = new Set(authorized);
+  return barcodes.map((barcode) => {
+    const slot = byBarcode.get(barcode);
+    if (!intended.has(barcode)) return { barcode, slot, reason: '不在已发放领用单' };
+    if (!slot) return { barcode, reason: '存储位没有此条码' };
+    if (slot.occupancy === 'unknown') return { barcode, slot, reason: '位置待核对' };
+    if (!slot.enabled) return { barcode, slot, reason: '库位已停用' };
+    if (slot.reserved_by) return { barcode, slot, reason: '库位已预留' };
+    return { barcode, slot };
+  });
+}
+
 function Outbound() {
   const { state, operate, act, busy } = useWorkspace();
   const [reference, setReference] = useState('');
   const [barcodes, setBarcodes] = useState('');
   const [feedback, setFeedback] = useState('');
+  const [failure, setFailure] = useState('');
+  const [unconfirmed, setUnconfirmed] = useState<{ reference: string; barcodes: string[] }>();
   const [intentFeedback, setIntentFeedback] = useState('');
-  const jobs = state.jobs.filter((job) => job.kind === 'outbound');
+  const [filter, setFilter] = useState<JobFilter>('');
+  const [intentFilter, setIntentFilter] = useState<'' | 'issued' | 'revoked'>('');
+  const jobs = jobFilter(state.jobs.filter((job) => job.kind === 'outbound'), filter);
   const issued = state.intents.filter((intent) => intent.status === 'issued');
+  const selectedIntent = issued.find((intent) => intent.reference === reference.trim());
+  const scanned = [...new Set(barcodes.split(/[\n\r,，]+/).map((value) => value.trim()).filter(Boolean))];
+  const candidates = reference.trim() ? evaluate(scanned, selectedIntent?.barcodes ?? [], state.slots) : [];
+  const ready = candidates.filter((candidate) => !candidate.reason).map((candidate) => candidate.barcode);
+  const intents = intentFilter ? state.intents.filter((intent) => intent.status === intentFilter) : state.intents;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const scanned = [...new Set(barcodes.split(/[\n\r,，]+/).map((value) => value.trim()).filter(Boolean))];
-    if (!scanned.length || !reference.trim()) return;
+    const payload = unconfirmed ?? { reference: reference.trim(), barcodes: ready };
+    if (!payload.reference || !payload.barcodes.length) return;
     setFeedback('');
+    setFailure('');
     setIntentFeedback('');
-    if (await act('outbound.start', { reference: reference.trim(), barcodes: scanned })) {
-      setReference('');
-      setBarcodes('');
+    if (await act('outbound.start', payload, {
+      onError: (message, error) => {
+        setFailure(message);
+        const rejected = error instanceof RequestError && error.status >= 400 && error.status < 500;
+        // 未收到明确拒绝时用原载荷重试，以复用幂等键并查询首次结果。
+        setUnconfirmed(rejected ? undefined : payload);
+      },
+    })) {
+      setUnconfirmed(undefined);
+      const sent = new Set(payload.barcodes);
+      const blocked = scanned.filter((barcode) => !sent.has(barcode));
+      if (!blocked.length) setReference('');
+      setBarcodes(blocked.join('\n'));
+      setFeedback(`已创建出库任务 · ${sent.size} 件${blocked.length ? `，另有 ${blocked.length} 件未提交` : ''}。`);
     }
   }
 
   return <>
     <PageHeading title="出库" />
     {operate && <Section title="领用出库">
+      {failure && <div className="receipt-feedback"><Notice error>{failure}</Notice></div>}
       <form className="section-form" onSubmit={submit}>
           <label>领用单<input name="reference" list="outbound-intents" value={reference} required maxLength={120}
+            autoComplete="off" placeholder="选择或输入已发放领用单" disabled={busy}
             onChange={(event) => {
               const value = event.target.value;
               setReference(value);
+              setUnconfirmed(undefined);
               const intent = issued.find((item) => item.reference === value);
               if (intent) setBarcodes(intent.barcodes.join('\n'));
             }} /></label>
           <datalist id="outbound-intents">{issued.map((intent) => <option key={intent.reference} value={intent.reference} />)}</datalist>
-          <label className="wide-field">物料条码<textarea name="barcodes" rows={3} value={barcodes}
-            onChange={(event) => setBarcodes(event.target.value)} required placeholder="每行一个条码" /></label>
-        <button type="submit" className="primary" disabled={busy}>开始出库</button>
+          <label className="wide-field">物料条码<textarea name="barcodes" rows={3} value={barcodes} disabled={busy}
+            onChange={(event) => { setBarcodes(event.target.value); setUnconfirmed(undefined); }}
+            required placeholder="每行一个条码，或选择领用单后自动填入" /></label>
+        <button type="submit" className="primary" disabled={busy || (!unconfirmed && !ready.length)}>
+          {unconfirmed ? '重试出库提交' : '开始出库'}
+        </button>
       </form>
+      {candidates.length > 0 && <div className="candidates" aria-label="出库候选核对">
+        <div className="candidates-summary">
+          <span>可出库 <strong>{ready.length}</strong></span>
+          <span>阻断 <strong>{candidates.length - ready.length}</strong></span>
+          {!!ready.length && ready.length < candidates.length && <span className="muted">仅提交可出库条码</span>}
+        </div>
+        <ul>{candidates.map((candidate) => <li key={candidate.barcode}>
+          <code>{candidate.barcode}</code>
+          <span className="candidate-slot">{candidate.slot ? <>{candidate.slot.code} · {label(candidate.slot.status)}</> : '—'}</span>
+          <span className={`candidate-reason${candidate.reason ? ' blocked' : ''}`}>{candidate.reason ?? '可出库'}</span>
+        </li>)}</ul>
+      </div>}
+      {candidates.length > 0 && !ready.length && <p className="muted block-hint" role="status">
+        没有可出库的条码：请核对领用单与站内占用后再提交。
+      </p>}
+      {reference.trim() && !selectedIntent && <p className="muted block-hint" role="status">
+        该领用单尚未发放或不在当前站点的有效意图中。
+      </p>}
     </Section>}
-    {state.intents.length > 0 && <Section title="领用意图" actions={operate && state.material_sink === 'plane' &&
+    {state.intents.length > 0 && <Section title="领用意图" actions={<>
+      <div className="segment" role="group" aria-label="领用意图筛选">
+        {([['', '全部'], ['issued', '已发放'], ['revoked', '已撤销']] as const).map(([key, name]) =>
+          <button key={key} type="button" aria-pressed={intentFilter === key} onClick={() => setIntentFilter(key)}>{name}</button>)}
+      </div>
+      {operate && state.material_sink === 'plane' &&
       <button type="button" className="compact" disabled={busy} onClick={() => void act<{ synced: number; revoked: number }>('intents.sync', {}, {
         onSuccess: (result) => setIntentFeedback(`已同步 ${result.synced} 张领用单，撤销 ${result.revoked} 张。`),
-      })}>刷新领用单</button>}>
+      })}>刷新领用单</button>}
+    </>}>
       {intentFeedback && <div className="receipt-feedback"><Notice>{intentFeedback}</Notice></div>}
-      <DataTable name="领用意图" data={state.intents} columns={intentColumns} empty="暂无领用意图。" />
+      <DataTable name="领用意图" data={intents} columns={intentColumns}
+        empty={intentFilter ? '没有符合条件的领用意图。' : '暂无领用意图。'} />
     </Section>}
-    <Section title="出库任务">
+    <Section title="出库任务" actions={<div className="segment" role="group" aria-label="出库任务筛选">
+      {jobFilters.map(([key, name]) => <button key={key} type="button" aria-pressed={filter === key}
+        onClick={() => setFilter(key)}>{name}</button>)}
+    </div>}>
       {feedback && <div className="receipt-feedback"><Notice>{feedback}</Notice></div>}
-      <OutboundJobs jobs={jobs} onTerminated={setFeedback} />
+      <OutboundJobs jobs={jobs} onTerminated={setFeedback} empty={filter ? '没有符合条件的出库任务。' : '暂无出库任务。'} />
     </Section>
   </>;
 }
@@ -304,10 +392,13 @@ const intentColumns: ColumnDef<StationState['intents'][number], unknown>[] = [
   { header: '来源', accessorKey: 'source', cell: ({ row }) => label(row.original.source) },
   { header: '状态', accessorKey: 'status', cell: ({ row }) => <Status value={row.original.status} /> },
   { header: '待出库条码', accessorKey: 'barcodes', cell: ({ row }) => row.original.barcodes.length
-    ? row.original.barcodes.map((barcode) => <code key={barcode}>{barcode}</code>) : <span className="muted">—</span> },
+    ? <span className="intent-barcodes">{row.original.barcodes.map((barcode) => <code key={barcode}>{barcode}</code>)}</span>
+    : <span className="muted">—</span> },
 ];
 
-function OutboundJobs({ jobs, onTerminated }: { jobs: Job[]; onTerminated: (message: string) => void }) {
+function OutboundJobs({ jobs, onTerminated, empty = '暂无出库任务。' }: {
+  jobs: Job[]; onTerminated: (message: string) => void; empty?: string;
+}) {
   const { state, operate, act, busy } = useWorkspace();
   const slots = new Map(state.slots.map((slot) => [slot.id, slot]));
   const deliveries = new Map(state.outbox.filter((event) => event.kind === 'OUT' && event.line_id)
@@ -353,11 +444,13 @@ function OutboundJobs({ jobs, onTerminated }: { jobs: Job[]; onTerminated: (mess
   });
   return <>
     {confirmations > 0 && <p className="muted handoff-hint">当前交接 {confirmations} 件待取板，确认取走仅作用于所选物料。</p>}
-    <DataTable name="出库任务" data={jobs} columns={columns} empty="暂无出库任务。" />
+    <DataTable name="出库任务" data={jobs} columns={columns} empty={empty} />
   </>;
 }
 
-function TransferJobs({ jobs, confirmReceipt }: { jobs: Job[]; confirmReceipt?: (job: Job) => Promise<void> }) {
+function TransferJobs({ jobs, confirmReceipt, empty = '暂无任务。' }: {
+  jobs: Job[]; confirmReceipt?: (job: Job) => Promise<void>; empty?: string;
+}) {
   const { state, operate, busy } = useWorkspace();
   const slots = new Map(state.slots.map((slot) => [slot.id, slot.code]));
   const columns: ColumnDef<Job, unknown>[] = [
@@ -396,7 +489,7 @@ function TransferJobs({ jobs, confirmReceipt }: { jobs: Job[]; confirmReceipt?: 
       </div>;
     },
   });
-  return <DataTable name="任务明细" data={jobs} columns={columns} empty="暂无任务。" />;
+  return <DataTable name="任务明细" data={jobs} columns={columns} empty={empty} />;
 }
 
 type Schedule = StationState['schedules'][number];
@@ -404,9 +497,23 @@ type Difference = NonNullable<Job['differences']>[number];
 type Choice = { decision: 'apply' | 'keep'; reason: string };
 type ReviewResult = { reviewed: number; failed: { code: string; message: string }[]; remaining: number };
 
+/** 定时计划最近一次到期的结果；可点击定位到对应盘点作业。 */
+function ScheduleResult({ schedule, open }: { schedule: Schedule; open: (id: string) => void }) {
+  if (!schedule.last_attempt_at || !schedule.last_result) return <span className="muted">—</span>;
+  return <span className="cell-stack">
+    <span><Status value={schedule.last_result} /> · {time(schedule.last_attempt_at)}</span>
+    {schedule.last_result === 'failed' && schedule.last_detail && <span className="muted">{schedule.last_detail}</span>}
+    {schedule.last_result === 'started' && schedule.last_job_id
+      && <button type="button" className="slot-link" onClick={() => open(schedule.last_job_id!)}>查看作业</button>}
+    {schedule.last_result === 'deferred_busy' && <span className="muted">范围内有活动作业，空闲后自动重试</span>}
+  </span>;
+}
+
 export function Stocktake() {
   const { state, act, busy, review, operate } = useWorkspace();
-  const [selected, setSelected] = useState('');
+  const [params, setParams] = useSearchParams();
+  const record = useRef<HTMLSelectElement>(null);
+  const selected = params.get('job');
   const jobs = state.jobs.filter((job) => job.kind === 'stocktake');
   const current = jobs.find((job) => job.id === selected) ?? jobs[0];
   const zones = [...new Set(state.slots.map((slot) => slot.zone))].sort();
@@ -415,7 +522,9 @@ export function Stocktake() {
   async function start(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
-    if (await act('stocktake.start', { scope: read(data, 'scope') })) setSelected('');
+    await act<{ job: Job }>('stocktake.start', { scope: read(data, 'scope') }, {
+      onSuccess: ({ job }) => setParams({ job: job.id }),
+    });
   }
 
   async function createSchedule(event: FormEvent<HTMLFormElement>) {
@@ -430,6 +539,10 @@ export function Stocktake() {
     { header: '周期（分钟）', accessorKey: 'interval_minutes' },
     { header: '状态', accessorKey: 'enabled', cell: ({ row }) => row.original.enabled ? '启用' : '停用' },
     { header: '下次运行', accessorKey: 'next_run_at', cell: ({ row }) => row.original.enabled ? time(row.original.next_run_at) : '—' },
+    { id: 'last', header: '上次触发', cell: ({ row }) => <ScheduleResult schedule={row.original} open={(id) => {
+      setParams({ job: id });
+      record.current?.focus();
+    }} /> },
   ];
   if (review) scheduleColumns.push({
     id: 'actions', header: '操作', cell: ({ row }) => row.original.enabled && <button className="compact" type="button"
@@ -448,7 +561,7 @@ export function Stocktake() {
       {current
         ? <>
             <div className="section-form">
-              <label>盘点记录<select value={current.id} onChange={(event) => setSelected(event.target.value)}>
+              <label>盘点记录<select ref={record} value={current.id} onChange={(event) => setParams({ job: event.target.value })}>
                 {jobs.map((job) => <option key={job.id} value={job.id}>
                   {time(job.created_at)} · {label(job.scope ?? 'all')} · {label(job.status)}
                 </option>)}

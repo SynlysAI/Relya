@@ -68,6 +68,8 @@ export interface Job {
   status: string;
   reference: string;
   created_at: string;
+  /** 创建、设备到达、观测与复核中最晚的时间。 */
+  updated_at?: string;
   scope?: string;
   observations?: { slot_id: string; code: string; recorded: boolean; barcode: string | null; read_failed: boolean }[];
   lines: {
@@ -169,7 +171,10 @@ export interface StationState {
     barcode: string | null;
     receipt: { mode: string; replayed: boolean; received_at: string } | null;
   }[];
-  schedules: { id: string; scope: string; interval_minutes: number; enabled: boolean; next_run_at: string }[];
+  schedules: {
+    id: string; scope: string; interval_minutes: number; enabled: boolean; next_run_at: string;
+    last_attempt_at?: string | null; last_result?: string; last_detail?: string; last_job_id?: string | null;
+  }[];
   intents: { reference: string; barcodes: string[]; source: string; external_id: string; status: string }[];
   todos: Todo[];
   material_sink: string;
@@ -279,7 +284,7 @@ export function stationPage(id: string): string {
 
 export interface ActionFeedback<T> {
   onSuccess?: (result: T) => void;
-  onError?: (message: string) => void;
+  onError?: (message: string, error: unknown) => void;
 }
 
 export type Action = <T = unknown>(

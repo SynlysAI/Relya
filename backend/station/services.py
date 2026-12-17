@@ -12,6 +12,7 @@ from .inputs import ACTION_SPECS
 from .models import (
     Alarm,
     Audit,
+    CountSchedule,
     DeliveryReceipt,
     Intent,
     Job,
@@ -130,6 +131,7 @@ def _move(source, destination, barcode):
     destination.save(update_fields=["barcode"])
 
 
+_SCHEDULE_RESULT_FIELDS = ["last_attempt_at", "last_result", "last_detail", "last_job"]
 TODO_PRIORITY = {
     Todo.Kind.PICKUP: Todo.Priority.MEDIUM,
     Todo.Kind.REVIEW: Todo.Priority.HIGH,
@@ -351,6 +353,13 @@ def _serialize_job(job):
             for row in observations
             if _is_difference(row)
         ]
+    # 作业没有独立的更新时间戳，最近变更取创建、设备到达、观测与复核中最晚的时间。
+    changes = [job.created_at]
+    changes += [line.arrived_at for line in lines if line.arrived_at]
+    if job.kind == Job.Kind.STOCKTAKE:
+        changes += [row.observed_at for row in observations if row.observed_at]
+        changes += [row.reviewed_at for row in observations if row.reviewed_at]
+    data["updated_at"] = max(changes).isoformat()
     return data
 
 
@@ -463,13 +472,19 @@ def _serialize_receipt(receipt):
 
 
 def _serialize_schedule(schedule):
-    """返回盘点计划及下一次执行时间。"""
+    """返回盘点计划、下一次执行时间及最近一次触发结果。"""
     return {
         "id": str(schedule.pk),
         "scope": schedule.scope,
         "interval_minutes": schedule.interval_minutes,
         "enabled": schedule.enabled,
         "next_run_at": schedule.next_run_at.isoformat(),
+        "last_attempt_at": (
+            schedule.last_attempt_at.isoformat() if schedule.last_attempt_at else None
+        ),
+        "last_result": schedule.last_result,
+        "last_detail": schedule.last_detail,
+        "last_job_id": str(schedule.last_job_id) if schedule.last_job_id else None,
     }
 
 
@@ -517,6 +532,13 @@ def station_state(station):
     )
     jobs = list(history.filter(status__in=ACTIVE))
     jobs.extend(history.exclude(status__in=ACTIVE)[:100])
+    schedules = list(station.schedules.order_by("scope", "pk"))
+    # 保留计划指向的盘点作业，避免它滑出近期列表后无法定位。
+    historical_schedule_jobs = {schedule.last_job_id for schedule in schedules} - {
+        None, *(job.pk for job in jobs)
+    }
+    if historical_schedule_jobs:
+        jobs.extend(history.filter(pk__in=historical_schedule_jobs))
     weight = {Todo.Priority.HIGH: 0, Todo.Priority.MEDIUM: 1, Todo.Priority.LOW: 2}
     todos = sorted(
         station.todos.select_related("line", "job").filter(status=Todo.Status.OPEN),
@@ -554,9 +576,7 @@ def station_state(station):
             _serialize_outbox(event)
             for event in station.outbox.select_related("deliveryreceipt").order_by("-occurred_at")[:100]
         ],
-        "schedules": [
-            _serialize_schedule(schedule) for schedule in station.schedules.order_by("scope", "pk")
-        ],
+        "schedules": [_serialize_schedule(schedule) for schedule in schedules],
         "intents": intents,
         "todos": [_serialize_todo(todo) for todo in todos],
         "material_sink": material.current_sink().mode,
@@ -1831,14 +1851,29 @@ def _tick_station(station_id, now):
         for schedule in station.schedules.filter(enabled=True, next_run_at__lte=now).order_by(
             "next_run_at"
         ):
+            schedule.last_attempt_at = now
             try:
-                _stocktake_start(station, None, {"scope": schedule.scope})
+                job = _stocktake_start(station, None, {"scope": schedule.scope})["job"]
             except DomainError as error:
                 if error.code == "SCOPE_BUSY":
+                    # 范围内仍有活动作业：保留到期的 next_run_at，下一个周期继续尝试并留痕一次。
+                    if schedule.last_result != CountSchedule.Result.DEFERRED_BUSY:
+                        _audit(station, "schedule.deferred", f"{schedule.pk} {schedule.scope}")
+                    schedule.last_result = CountSchedule.Result.DEFERRED_BUSY
+                    schedule.last_detail = ""
+                    schedule.last_job = None
+                    schedule.save(update_fields=_SCHEDULE_RESULT_FIELDS)
                     continue
                 _alarm(station, error.code, error.message)
+                schedule.last_result = CountSchedule.Result.FAILED
+                schedule.last_detail = error.message[:200]
+                schedule.last_job = None
+            else:
+                schedule.last_result = CountSchedule.Result.STARTED
+                schedule.last_detail = ""
+                schedule.last_job_id = job["id"]
             schedule.next_run_at = now + timedelta(minutes=schedule.interval_minutes)
-            schedule.save(update_fields=["next_run_at"])
+            schedule.save(update_fields=["next_run_at", *_SCHEDULE_RESULT_FIELDS])
     for event in station.outbox.filter(
         status__in=(Outbox.Status.PENDING, Outbox.Status.RETRY),
         next_attempt_at__lte=now,

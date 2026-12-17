@@ -415,7 +415,17 @@ class DeliveryReceipt(models.Model):
 
 
 class CountSchedule(models.Model):
-    """站点整站或选区盘点的定时计划。"""
+    """站点整站或选区盘点的定时计划。
+
+    ``last_*`` 字段记录最近一次到期的触发结果：``started`` 表示已生成盘点作业，
+    ``deferred_busy`` 表示范围内有活动作业而延期（下次仍会重试），``failed`` 表示
+    站点未就绪等原因未能启动，详情保存在 ``last_detail``。
+    """
+
+    class Result(models.TextChoices):
+        STARTED = "started"
+        DEFERRED_BUSY = "deferred_busy"
+        FAILED = "failed"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     station = models.ForeignKey(Station, on_delete=models.CASCADE, related_name="schedules")
@@ -423,6 +433,12 @@ class CountSchedule(models.Model):
     interval_minutes = models.PositiveIntegerField()
     enabled = models.BooleanField(default=True)
     next_run_at = models.DateTimeField()
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+    last_result = models.CharField(max_length=16, blank=True, choices=Result.choices)
+    last_detail = models.CharField(max_length=200, blank=True)
+    last_job = models.ForeignKey(
+        Job, null=True, blank=True, on_delete=models.SET_NULL, related_name="schedules"
+    )
 
     class Meta:
         constraints: ClassVar = [
