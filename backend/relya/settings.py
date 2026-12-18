@@ -9,7 +9,7 @@ from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 # 发布版本：OpenAPI 与健康检查对外报告同一口径，随 pyproject / package.json 同步更新。
-RELYA_VERSION = "0.8.0"
+RELYA_VERSION = "0.8.1"
 
 
 def env_list(name, default=""):

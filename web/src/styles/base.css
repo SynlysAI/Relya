@@ -2,11 +2,13 @@
 html { height: 100%; }
 body { margin: 0; min-height: 100%; background: var(--background); }
 button, input, select, textarea { font: inherit; }
-a { color: var(--accent-dark); text-underline-offset: 3px; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; text-underline-offset: 2px; }
 h1, h2, h3, p { margin: 0; }
 button, a, input, select, textarea, summary { -webkit-tap-highlight-color: transparent; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: var(--r-sm); }
-::selection { background: rgba(63, 107, 102, 0.18); }
+button:not(:disabled), [role="button"]:not(:disabled) { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-xs); }
+::selection { background: var(--accent-soft-hover); }
 
 .sr-only {
   position: absolute;
@@ -23,121 +25,136 @@ button, a, input, select, textarea, summary { -webkit-tap-highlight-color: trans
   z-index: 50;
   top: 8px;
   left: 8px;
-  padding: 8px 12px;
+  padding: 6px 10px;
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
   box-shadow: var(--shadow-md);
   transform: translateY(-200%);
 }
 .skip-link:focus { transform: translateY(0); }
 
 /* ---------- 按钮 ---------- */
+/* 对应 Plane propel Button：control-height-md 28px、radius-md 6px、13px/500。
+   primary 为品牌实色，secondary 带边框与 raised-100 阴影，danger 为 danger-primary 实色。 */
 button, .button {
   display: inline-flex;
-  gap: 7px;
+  gap: 6px;
   align-items: center;
   justify-content: center;
-  min-height: 36px;
-  padding: 6px 13px;
+  min-height: var(--control-md);
+  min-width: 48px;
+  padding: 0 10px;
   border: 1px solid var(--border-strong);
-  border-radius: var(--r-md);
+  border-radius: var(--r-sm);
   background: var(--surface);
-  color: var(--text);
-  font-weight: 550;
+  color: var(--secondary);
+  font-size: 13px;
+  font-weight: 500;
   text-align: center;
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
   box-shadow: var(--shadow-sm);
-  transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform 90ms var(--ease);
+  transition: background-color var(--dur-fast) ease-out, border-color var(--dur-fast) ease-out,
+    color var(--dur-fast) ease-out, box-shadow var(--dur-fast) ease-out;
 }
-button:not(:disabled):hover, .button:hover { background: var(--hover); border-color: #c5c5bb; }
-button:not(:disabled):active, .button:active { transform: scale(0.98); background: var(--surface-3); }
-button:disabled { opacity: 0.55; cursor: not-allowed; box-shadow: none; }
+button:not(:disabled):hover, .button:hover { background: var(--hover); color: var(--text); text-decoration: none; }
+button:not(:disabled):active, .button:active { background: var(--active); }
+button:disabled { border-color: var(--border); background: transparent; color: var(--disabled); cursor: not-allowed; box-shadow: none; }
 button svg, .button svg { flex-shrink: 0; }
-.primary { border-color: var(--accent); color: #fff; background: var(--accent); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), var(--shadow-sm); }
-button.primary:not(:disabled):hover, .button.primary:hover { background: var(--accent-dark); border-color: var(--accent-dark); }
-button.primary:not(:disabled):active, .button.primary:active { background: #284a46; }
-.danger { border-color: #b8473c; color: #fff; background: #a63c32; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), var(--shadow-sm); }
-button.danger:not(:disabled):hover, .button.danger:hover { background: var(--error); border-color: var(--error); }
-.icon-button { min-width: 36px; padding: 6px; background: transparent; border-color: transparent; box-shadow: none; }
-.icon-button:not(:disabled):hover { background: var(--surface-3); border-color: transparent; }
-.compact { font-size: 12px; min-height: 30px; padding: 4px 10px; border-radius: var(--r-sm); }
+.primary { border-color: transparent; color: var(--on-color); background: var(--accent); box-shadow: none; }
+button.primary:not(:disabled):hover, .button.primary:hover { background: var(--accent-dark); border-color: transparent; color: var(--on-color); }
+button.primary:not(:disabled):active, .button.primary:active { background: var(--accent-darker); }
+button.primary:disabled { background: var(--surface-2); color: var(--disabled); }
+.danger { border-color: transparent; color: var(--on-color); background: var(--error); box-shadow: none; }
+button.danger:not(:disabled):hover, .button.danger:hover { background: var(--error-hover); border-color: transparent; }
+.icon-button { min-width: var(--control-md); min-height: var(--control-md); padding: 0; background: transparent; border-color: transparent; color: var(--secondary); box-shadow: none; }
+.icon-button:not(:disabled):hover { background: var(--hover); border-color: transparent; color: var(--text); }
+.compact { min-height: var(--control-sm); min-width: var(--control-sm); font-size: 12px; padding: 0 8px; border-radius: var(--r-sm); }
 
 /* ---------- 表单控件 ---------- */
+/* 对应 Plane propel InputField：layer-2 底、subtle-1 边框，聚焦时 accent 边框 + 2px/20% 环。 */
 input:not([type="checkbox"]), select, textarea {
   min-width: 0;
-  min-height: 36px;
-  padding: 6px 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-md);
+  min-height: var(--control-md);
+  padding: 4px 10px;
+  border: 1px solid var(--border-subtle-1);
+  border-radius: var(--r-sm);
   background: var(--surface);
-  color: inherit;
-  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  color: var(--text);
+  caret-color: var(--accent);
+  transition: border-color var(--dur-fast) ease-out, box-shadow var(--dur-fast) ease-out, background-color var(--dur-fast) ease-out;
 }
 input:not([type="checkbox"]):not(:disabled):hover, select:not(:disabled):hover, textarea:not(:disabled):hover {
-  border-color: #bdbdb3;
+  border-color: var(--border-strong);
+  background: var(--hover);
 }
 input:not([type="checkbox"]):focus-visible, select:focus-visible, textarea:focus-visible {
   outline: none;
   border-color: var(--accent);
+  background: var(--surface);
   box-shadow: var(--ring);
 }
-input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; }
 select { max-width: 100%; cursor: pointer; }
 textarea { resize: vertical; line-height: 1.55; }
 input::placeholder, textarea::placeholder { color: var(--tertiary); }
-input:disabled, textarea:disabled, select:disabled { background: var(--surface-2); color: var(--secondary); cursor: not-allowed; }
+input:disabled, textarea:disabled, select:disabled { background: var(--surface); border-color: var(--border); color: var(--disabled); cursor: not-allowed; }
 
 /* ---------- 排版与代码 ---------- */
-code, pre { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+code, pre { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; }
 code { overflow-wrap: anywhere; }
-.muted { color: var(--secondary); font-size: 12px; }
+.muted { color: var(--tertiary); font-size: 12px; }
 .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--tertiary); }
 
 /* ---------- 表格 ---------- */
 .table-scroll { overflow-x: auto; scrollbar-gutter: stable; }
 .table-scroll:focus-visible { outline-offset: -3px; }
-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-th, td { padding: 10px 16px; border-top: 1px solid var(--border); text-align: left; vertical-align: middle; }
+/* 对应 Plane propel Table：38px 行高、12px/600 表头、仅横向分隔线、hover 换 surface-2。 */
+table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { height: 38px; padding: 8px 14px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
 th {
-  background: #fafaf8;
+  height: 38px;
+  padding: 6px 14px;
+  background: var(--surface-2);
   color: var(--secondary);
   white-space: nowrap;
   font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0;
 }
-tbody tr { transition: background-color var(--dur-fast) var(--ease); }
-tbody tr:hover { background: #fbfbf8; }
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr { transition: background-color var(--dur-fast) ease-out; }
+tbody tr:hover { background: var(--surface-2); }
 tbody td { min-width: 72px; }
 .table-empty, .empty-block { padding: 28px 16px; color: var(--secondary); text-align: center; }
 .cell-stack { display: grid; gap: 4px; }
-.audit-detail summary, .simulator summary { cursor: pointer; color: var(--accent-dark); }
+.audit-detail summary, .simulator summary { cursor: pointer; color: var(--accent); }
 .audit-detail pre { overflow-wrap: anywhere; white-space: pre-wrap; }
 
-/* ---------- 状态徽章 ---------- */
+/* ---------- 状态徽章（Plane propel Badge：20px 高、rounded-sm、11px/500） ---------- */
 .status {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  gap: 4px;
   max-width: 100%;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  color: #514f45;
-  font-size: 12px;
-  font-weight: 550;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--r-xs);
+  background: var(--surface-3);
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 500;
   white-space: nowrap;
+  line-height: 1;
 }
-.status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: 0.7; flex-shrink: 0; }
+.status::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
 .status-online, .status-completed, .status-sent, .status-delivered, .status-ready, .status-healthy, .status-done, .status-observed, .status-recorded, .status-reviewed, .status-issued, .status-started { background: var(--success-soft); color: var(--success); }
 .status-awaiting_confirmation, .status-awaiting_review, .status-open, .status-reserved, .status-pending, .status-running, .status-pickup, .status-review, .status-read_failed, .status-paused, .status-retry, .status-warning, .status-medium, .status-high, .status-arrived, .status-applied, .status-deferred_busy { background: var(--warning-soft); color: var(--warning); }
 .status-offline, .status-failed, .status-dead_letter, .status-error, .status-critical, .status-cancelled, .status-interrupted { background: var(--error-soft); color: var(--error); }
-.status-stopped, .status-idle, .status-uninitialized, .status-local, .status-simulated, .status-low, .status-info { background: var(--surface-2); color: #514f45; }
+.status-stopped, .status-idle, .status-uninitialized, .status-local, .status-simulated, .status-low, .status-info { background: var(--surface-3); color: var(--secondary); }
 .status-online::before { animation: pulse-dot 2s ease-in-out infinite; }
 @keyframes pulse-dot {
   0%, 100% { opacity: 0.75; transform: scale(1); }
@@ -150,9 +167,9 @@ tbody td { min-width: 72px; }
   gap: 8px;
   align-items: center;
   flex-wrap: wrap;
-  padding: 10px 13px;
+  padding: 8px 12px;
   border: 1px solid var(--border);
-  border-radius: var(--r-md);
+  border-radius: var(--r-sm);
   background: var(--surface);
   font-size: 13px;
 }

@@ -1,6 +1,6 @@
 [project]
 name = "relya"
-version = "0.8.0"
+version = "0.8.1"
 description = "Station Material Management"
 requires-python = ">=3.12,<3.15"
 dependencies = [

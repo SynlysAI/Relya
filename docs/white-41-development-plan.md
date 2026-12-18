@@ -73,6 +73,8 @@ PostgreSQL 31 项、Playwright Chromium 9 项通过。前端生产构建、后�
 
 0.8.0 补齐操作台状态条、数据过期保护、停止确认、出库候选预检与定时盘点最近结果。迁移与合成环境结果见 [操作台精修验收记录](white-41-ui-polish-acceptance.md)。
 
+0.8.1 将站端操作台的视觉令牌切换为 Plane 母设计规范：冷调蓝灰中性色、品牌蓝主操作、Plane 控件高度与圆角阶、Badge 与导航选中态样式。信息架构、业务逻辑与交互不变，详见 [站端操作台 UI 与可视化规格](white-41-station-ui-spec.md#52-设计令牌与动效)。
+
 ## 5. 开发与验收检查
 
 - 后端在 `backend/` 运行 `uv run ruff check .`、`uv run python manage.py makemigrations --check --dry-run`、`uv run python manage.py spectacular --validate --fail-on-warn` 和 `uv run pytest`。数据库锁与并发验证使用 PostgreSQL。
